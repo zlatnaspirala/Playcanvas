@@ -9,11 +9,14 @@ export default /* glsl */`
 
     #ifndef ENV_ATLAS
     #define ENV_ATLAS
-        uniform sampler2D texture_envAtlas;
+        uniform sampler2D {LIT_ENV_ATLAS};
     #endif
 #endif
 
 void addAmbient(vec3 worldNormal) {
+
+    vec3 ambient = vec3(0.0);
+
     #ifdef LIT_AMBIENT_SOURCE == AMBIENTSH
 
         vec3 n = cubeMapRotate(worldNormal);
@@ -28,7 +31,7 @@ void addAmbient(vec3 worldNormal) {
             ambientSH[7] * (3.0 * n.z * n.z - 1.0) +
             ambientSH[8] * (n.x * n.x - n.y * n.y);
 
-        dDiffuseLight += processEnvironment(max(color, vec3(0.0)));
+        ambient = processEnvironment(max(color, vec3(0.0)));
 
     #endif
 
@@ -37,16 +40,18 @@ void addAmbient(vec3 worldNormal) {
         vec3 dir = normalize(cubeMapRotate(worldNormal) * vec3(-1.0, 1.0, 1.0));
         vec2 uv = mapUv(toSphericalUv(dir), vec4(128.0, 256.0 + 128.0, 64.0, 32.0) / atlasSize);
 
-        vec4 raw = texture2D(texture_envAtlas, uv);
+        vec4 raw = texture2D({LIT_ENV_ATLAS}, uv);
         vec3 linear = {ambientDecode}(raw);
-        dDiffuseLight += processEnvironment(linear);
+        ambient = processEnvironment(linear);
 
     #endif
 
     #if LIT_AMBIENT_SOURCE == CONSTANT
 
-        dDiffuseLight += light_globalAmbient;
+        ambient = light_globalAmbient;
 
     #endif
+
+    dDiffuseLight += modifyAmbient(ambient, worldNormal);
 }
 `;

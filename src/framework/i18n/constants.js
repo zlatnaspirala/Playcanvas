@@ -6,7 +6,7 @@ export const DEFAULT_LOCALE = 'en-US';
 // then pick the first that satisfies the language.
 export const DEFAULT_LOCALE_FALLBACKS = {
     'en': 'en-US',
-    'es': 'en-ES',
+    'es': 'es-ES',
     'zh': 'zh-CN',
     'zh-HK': 'zh-TW',
     'zh-TW': 'zh-HK',
@@ -17,3 +17,7 @@ export const DEFAULT_LOCALE_FALLBACKS = {
     'ru': 'ru-RU',
     'ja': 'ja-JP'
 };
+
+// The name of the event fired by I18n when the locale changes, kept apart from I18n so that its
+// listeners do not import it.
+export const I18N_EVENT_CHANGE = 'change';

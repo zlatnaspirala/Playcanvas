@@ -6,6 +6,9 @@ import { Vec3 } from '../core/math/vec3.js';
 import { Vec4 } from '../core/math/vec4.js';
 import { math } from '../core/math/math.js';
 import { Frustum } from '../core/shape/frustum.js';
+import { MIPMAPFILTER_BOX } from '../platform/graphics/constants.js';
+import { SceneColorMapHandle } from '../platform/graphics/scene-color-map-handle.js';
+import { SceneDepthMapHandle } from '../platform/graphics/scene-depth-map-handle.js';
 import {
     VIEW_CENTER, ASPECT_AUTO, PROJECTION_PERSPECTIVE, PROJECTION_ORTHOGRAPHIC,
     LAYERID_WORLD, LAYERID_DEPTH, LAYERID_SKYBOX, LAYERID_UI, LAYERID_IMMEDIATE
@@ -13,11 +16,14 @@ import {
 import { FramePassColorGrab } from './graphics/frame-pass-color-grab.js';
 import { FramePassDepthGrab } from './graphics/frame-pass-depth-grab.js';
 import { CameraShaderParams } from './camera-shader-params.js';
+import { ClipPlanes, MAX_CLIP_PLANES } from './clip-planes.js';
 
 /**
  * @import { FramePass } from '../platform/graphics/frame-pass.js'
  * @import { GraphicsDevice } from '../platform/graphics/graphics-device.js'
+ * @import { Plane } from '../core/shape/plane.js'
  * @import { RenderTarget } from '../platform/graphics/render-target.js'
+ * @import { Texture } from '../platform/graphics/texture.js'
  * @import { FogParams } from './fog-params.js'
  * @import { Layer } from './layer.js'
  * @import { RenderView } from './render-view.js'
@@ -31,10 +37,11 @@ const _point = new Vec3();
 const _invViewProjMat = new Mat4();
 const _xrViewProjMat = new Mat4();
 const _xrViewFrustum = new Frustum();
-const _frustumViewInvMat = new Mat4();
 const _frustumViewMat = new Mat4();
 const _frustumViewProjMat = new Mat4();
 const _frustumPoints = [new Vec3(), new Vec3(), new Vec3(), new Vec3(), new Vec3(), new Vec3(), new Vec3(), new Vec3()];
+
+let id = 0;
 
 /**
  * A camera.
@@ -86,6 +93,62 @@ class Camera {
     }
 
     /**
+     * Reverses the clip depth of a matrix with the WebGPU depth range, a projection built by
+     * {@link Camera.applyShaderProjectionTransform} or a view projection made from it, for reverse-z
+     * (see {@link Camera#reverseZ}): the clip depth z becomes w - z, so the depth is 1 at the near
+     * plane and 0 at the far plane. Applied to a reversed matrix, it gives back the standard one.
+     * Computed from the 32-bit terms of the matrix, it loses the precision of the depth with a
+     * large ratio of the far clip to the near clip, see {@link Camera.setReverseZDepth}.
+     *
+     * @param {Mat4} matrix - The matrix to reverse the clip depth of.
+     * @param {Mat4} out - Receives the result. Can be the matrix itself.
+     * @returns {Mat4} out
+     * @ignore
+     */
+    static reverseClipDepth(matrix, out) {
+        if (out !== matrix) {
+            out.copy(matrix);
+        }
+        const d = out.data;
+        d[2] = d[3] - d[2];
+        d[6] = d[7] - d[6];
+        d[10] = d[11] - d[10];
+        d[14] = d[15] - d[14];
+        return out;
+    }
+
+    /**
+     * Writes the depth of reverse-z, computed from the clip planes, to a projection built by
+     * {@link Camera.applyShaderProjectionTransform} from a built-in projection, with the WebGPU
+     * depth range: the depth is 1 at the near plane and 0 at the far plane. Computed in double
+     * precision, the far plane stays in place with any ratio of the far clip to the near clip,
+     * unlike reversing the 32-bit terms of the projection with {@link Camera.reverseClipDepth},
+     * which with a near clip of 0.01 and a far clip of 100000 moves it to about 83900.
+     *
+     * @param {Mat4} out - The projection to write the depth of. Its other terms are kept.
+     * @param {boolean} perspective - True for a perspective projection, false for an orthographic
+     * one.
+     * @param {number} near - The near clip distance.
+     * @param {number} far - The far clip distance.
+     * @returns {Mat4} out
+     * @ignore
+     */
+    static setReverseZDepth(out, perspective, near, far) {
+        const d = out.data;
+        const range = far - near;
+        if (perspective) {
+            // depth = (near * z + far * near) / (far - near) / -z, for the view space z
+            d[10] = near / range;
+            d[14] = far * near / range;
+        } else {
+            // depth = (z + far) / (far - near)
+            d[10] = 1 / range;
+            d[14] = far / range;
+        }
+        return out;
+    }
+
+    /**
      * @type {ShaderPassInfo|null}
      */
     shaderPassInfo = null;
@@ -124,15 +187,106 @@ class Camera {
 
     /**
      * Frame passes that execute before this camera's main scene rendering, after the camera's
-     * directional shadow passes. Entries are picked up by the RenderPassForward that renders
-     * this camera's layers.
+     * directional shadow passes. Entries are picked up by the first RenderPassForward rendering
+     * this camera's layers in the frame, including one in the camera's frame passes, so they do
+     * not execute when no RenderPassForward renders the camera. They cannot include a
+     * RenderPassForward, as that would be nested under the one picking them up. When rendering
+     * multiple XR views, they execute for each view, apart from a compute pass, which executes
+     * once, as selected by its xrViewIndex.
      *
      * @type {FramePass[]}
      */
     beforePasses = [];
 
+    /**
+     * Frame passes that execute after everything this camera renders in the frame, including its
+     * frame passes when it uses those, and before the cameras rendering after it. When rendering
+     * multiple XR views, they execute once, after all the views.
+     *
+     * @type {FramePass[]}
+     */
+    afterPasses = [];
+
+    /**
+     * The handle to the scene depth map most recently published for this camera. The uniform the
+     * depth map is published to is global - the last camera to render owns it - so anything wanting
+     * the depth of one camera in particular reads it from here instead. See {@link SceneDepthReader}.
+     *
+     * @type {SceneDepthMapHandle}
+     * @ignore
+     */
+    sceneDepthMapHandle = new SceneDepthMapHandle();
+
+    /**
+     * The handle to the scene color map most recently published for this camera. The uniform the
+     * color map is published to is global, the same as for the depth map.
+     *
+     * @type {SceneColorMapHandle}
+     * @ignore
+     */
+    sceneColorMapHandle = new SceneColorMapHandle();
+
+    /**
+     * Whether the scene color map has mipmaps. See {@link CameraComponent#sceneColorMapMipmaps}.
+     *
+     * @type {boolean}
+     * @ignore
+     */
+    sceneColorMapMipmaps = true;
+
+    /**
+     * The filter used to generate the mipmaps of the scene color map. See
+     * {@link CameraComponent#sceneColorMapMipmapFilter}.
+     *
+     * @type {string}
+     * @ignore
+     */
+    sceneColorMapMipmapFilter = MIPMAPFILTER_BOX;
+
     /** @type {number} */
     jitter = 0;
+
+    /**
+     * True when the camera is set to render with reverse-z, see {@link Camera#reverseZ}.
+     *
+     * @type {boolean}
+     * @private
+     */
+    _reverseZ = false;
+
+    /**
+     * The scale of the exposure the camera renders with, multiplying the exposure of the scene, or
+     * of the physical camera with physical units. Set every frame by the effects adapting the
+     * exposure, such as the auto exposure of the camera frame.
+     *
+     * @type {number}
+     */
+    exposureScale = 1;
+
+    /**
+     * Whether the camera renders the sky of the scene. Cleared by the camera frame while one of its
+     * effects renders the sky for the camera in its place.
+     *
+     * @type {boolean}
+     */
+    skyVisible = true;
+
+    /**
+     * The clipping of the camera, see {@link Camera#clippingPlanes}. The renderer sets its uniforms
+     * for each pass of the camera.
+     *
+     * @type {ClipPlanes}
+     * @ignore
+     */
+    _clipPlanes = new ClipPlanes();
+
+    /**
+     * A unique id of the camera, used where the camera needs to be referenced without retaining
+     * it, for example as a key in {@link MeshInstance} draw command maps.
+     *
+     * @type {number}
+     */
+    id = id++;
 
     /**
      * The graphics device used by this camera. Required so the camera can compute its aspect
@@ -155,6 +309,7 @@ class Camera {
         this._calculateProjection = null;
         this._calculateTransform = null;
         this._clearColor = new Color(0.75, 0.75, 0.75, 1);
+        this._clearColors = null;
         this._clearColorBuffer = true;
         this._clearDepth = 1;
         this._clearDepthBuffer = true;
@@ -229,6 +384,81 @@ class Camera {
 
         this.framePasses.length = 0;
         this.beforePasses.length = 0;
+        this.afterPasses.length = 0;
+
+        // the handles can outlive the camera, held by whatever consumes the maps, so they record that
+        // their camera is gone instead of just being dropped
+        const depthHandle = this.sceneDepthMapHandle;
+        depthHandle.texture = null;
+        depthHandle.destroyed = true;
+
+        const colorHandle = this.sceneColorMapHandle;
+        colorHandle.texture = null;
+        colorHandle.destroyed = true;
+    }
+
+    /**
+     * Publishes the scene depth texture a producer has rendered for this camera, together with how
+     * it is encoded. Each producer passes its own encoding, as different producers store the depth
+     * differently. The camera parameters, the inverse view projection matrix and the viewport the
+     * depth was rendered with are captured as well. The texture is recorded on the handle of this
+     * camera, and also set to the global uniform, which holds the depth of whichever camera
+     * published last.
+     *
+     * @param {Texture} texture - The texture the depth was rendered to.
+     * @param {number} renderVersion - The render version it was rendered in.
+     * @param {boolean} linear - True when the texture stores the linear camera depth, false when it
+     * stores the depth buffer values.
+     * @param {boolean} packed - True when each linear depth is bit-packed into an RGBA8 texel.
+     * @param {boolean} reciprocal - True when the texture stores the reciprocals of the linear
+     * depths.
+     * @param {boolean} [flipY] - The flipY of the render target the camera rendered the depth with,
+     * which the texture matches the layout of. Defaults to false.
+     * @ignore
+     */
+    publishSceneDepthMap(texture, renderVersion, linear, packed, reciprocal, flipY = false) {
+        const handle = this.sceneDepthMapHandle;
+        handle.texture = texture;
+        handle.renderVersion = renderVersion;
+        handle.linear = linear;
+        handle.packed = linear && packed;
+        handle.reciprocal = linear && reciprocal;
+        this.fillShaderParams(handle.cameraParams);
+
+        // the matrices the shaders were given this frame, captured when the camera first rendered
+        // in it - see Camera#_storeShaderMatrices
+        handle.viewProjectionInverse.copy(this._viewProjInverse);
+
+        // the viewport the camera rendered to, the way Renderer#setupViewport sets it. WebGPU places
+        // it from the top of the target, unless the target stores its rows from the bottom
+        // (RENDERTARGET_ORIGIN_BOTTOM), as its flipY reflects
+        const { width, height } = texture;
+        const rect = this._rect;
+        const viewport = handle.viewport;
+        const y = Math.floor(rect.y * height);
+        viewport[0] = Math.floor(rect.x * width);
+        viewport[2] = Math.floor(rect.z * width);
+        viewport[3] = Math.floor(rect.w * height);
+        viewport[1] = flipY ? y : height - y - viewport[3];
+
+        SceneDepthMapHandle.setUniform(this.device, texture);
+    }
+
+    /**
+     * Publishes the scene color texture a producer has rendered for this camera, together with how
+     * it is encoded. The texture is recorded on the handle of this camera, and also set to the
+     * global uniform, which holds the color of whichever camera published last.
+     *
+     * @param {Texture} texture - The texture the color was rendered to.
+     * @param {boolean} gamma - True when the texture stores gamma encoded colors.
+     * @ignore
+     */
+    publishSceneColorMap(texture, gamma) {
+        const handle = this.sceneColorMapHandle;
+        handle.texture = texture;
+        handle.gamma = gamma;
+
+        SceneColorMapHandle.setUniform(this.device, texture);
     }
 
     /**
@@ -316,6 +546,40 @@ class Camera {
         return this._clearColor;
     }
 
+    /**
+     * Sets the clear color of a color attachment of the render target. Attachment 0 is
+     * {@link Camera#clearColor}, and the other attachments of a multiple render target clear to the
+     * same color unless given their own. Passing null removes the color of an attachment, so it
+     * clears to the attachment 0 color again.
+     *
+     * @param {number} index - The index of the color attachment.
+     * @param {Color|null} color - The clear color, or null to clear to the attachment 0 color.
+     */
+    setClearColor(index, color) {
+        Debug.assert(Number.isInteger(index) && index >= 0, `Invalid color attachment index ${index}.`);
+
+        if (index === 0) {
+            Debug.assert(color, 'The clear color of the color attachment 0 cannot be removed.');
+            this._clearColor.copy(color);
+        } else if (color) {
+            // stored sparsely, most cameras render to a single color attachment
+            this._clearColors ??= [];
+            (this._clearColors[index] ??= new Color()).copy(color);
+        } else if (this._clearColors) {
+            this._clearColors[index] = undefined;
+        }
+    }
+
+    /**
+     * Gets the clear color of a color attachment of the render target.
+     *
+     * @param {number} index - The index of the color attachment.
+     * @returns {Color} The clear color of the attachment.
+     */
+    getClearColor(index) {
+        return this._clearColors?.[index] ?? this._clearColor;
+    }
+
     set clearColorBuffer(newValue) {
         this._clearColorBuffer = newValue;
     }
@@ -354,6 +618,53 @@ class Camera {
 
     get clearStencilBuffer() {
         return this._clearStencilBuffer;
+    }
+
+    /**
+     * Sets the planes that clip what the camera renders, in world space. The planes are copied.
+     * See {@link CameraComponent#clippingPlanes}.
+     *
+     * @type {Plane[]}
+     */
+    set clippingPlanes(value) {
+        Debug.assert(!value || value.length <= MAX_CLIP_PLANES,
+            `CameraComponent#clippingPlanes supports up to ${MAX_CLIP_PLANES} planes, the rest ` +
+            'are ignored.');
+        this._clipPlanes.set(value);
+        this._updateClipPlanes();
+    }
+
+    get clippingPlanes() {
+        return this._clipPlanes.returned;
+    }
+
+    /**
+     * Sets whether only the parts behind all of the {@link Camera#clippingPlanes} are clipped,
+     * instead of the parts behind any of them.
+     *
+     * @type {boolean}
+     */
+    set clipIntersection(value) {
+        if (this._clipPlanes.intersection !== value) {
+            this._clipPlanes.intersection = value;
+            this._updateClipPlanes();
+        }
+    }
+
+    get clipIntersection() {
+        return this._clipPlanes.intersection;
+    }
+
+    /**
+     * Writes the clipping into the uniforms the shader reads, from the planes as they were
+     * assigned, and enables the clipping shader code when there is any plane.
+     *
+     * @private
+     */
+    _updateClipPlanes() {
+        const clipPlanes = this._clipPlanes;
+        clipPlanes.updateUniforms();
+        this.shaderParams.clipPlanes = clipPlanes.assigned.length > 0;
     }
 
     set cullFaces(newValue) {
@@ -400,6 +711,45 @@ class Camera {
 
     get frustumCulling() {
         return this._frustumCulling;
+    }
+
+    /**
+     * Sets whether the camera renders with a reversed depth buffer, see
+     * {@link CameraComponent#reverseZ}. The setting is kept on a device not supporting it (see
+     * {@link GraphicsDevice#supportsReverseZ}), which renders without it.
+     *
+     * @type {boolean}
+     */
+    set reverseZ(value) {
+        Debug.call(() => {
+            if (value && !this.device.supportsReverseZ) {
+                Debug.warnOnce('Camera#reverseZ is not supported by the device (GraphicsDevice#supportsReverseZ), rendering without it.');
+            }
+        });
+        this._reverseZ = value;
+    }
+
+    /**
+     * Gets whether the camera is set to render with a reversed depth buffer. See
+     * {@link Camera#reverseZActive} for whether it renders with it at the moment.
+     *
+     * @type {boolean}
+     */
+    get reverseZ() {
+        return this._reverseZ;
+    }
+
+    /**
+     * True when the camera renders with a reversed depth buffer: the depth is 1 at the near plane
+     * and 0 at the far plane, and the device reverses the depth clears and the depth tests of the
+     * camera. This is {@link Camera#reverseZ}, unless the device does not support it (see
+     * {@link GraphicsDevice#supportsReverseZ}), or the camera renders the views of an XR session,
+     * whose projections are not reversed.
+     *
+     * @type {boolean}
+     */
+    get reverseZActive() {
+        return this._reverseZ && this.device.supportsReverseZ && !this.xrActive;
     }
 
     set horizontalFov(newValue) {
@@ -668,6 +1018,8 @@ class Camera {
         this.calculateProjection = other.calculateProjection;
         this.calculateTransform = other.calculateTransform;
         this.clearColor = other.clearColor;
+        this._clearColors = null;
+        other._clearColors?.forEach((color, index) => this.setClearColor(index, color));
         this.clearColorBuffer = other.clearColorBuffer;
         this.clearDepth = other.clearDepth;
         this.clearDepthBuffer = other.clearDepthBuffer;
@@ -676,6 +1028,7 @@ class Camera {
         this.cullFaces = other.cullFaces;
         this.flipFaces = other.flipFaces;
         this.frustumCulling = other.frustumCulling;
+        this.reverseZ = other.reverseZ;
         this.layers = other.layers;
         this.orthoHeight = other.orthoHeight;
         this.projection = other.projection;
@@ -686,9 +1039,15 @@ class Camera {
         this.aperture = other.aperture;
         this.shutter = other.shutter;
         this.sensitivity = other.sensitivity;
+        this.sceneColorMapMipmaps = other.sceneColorMapMipmaps;
+        this.sceneColorMapMipmapFilter = other.sceneColorMapMipmapFilter;
+
+        this._clipPlanes.copy(other._clipPlanes);
+        this._updateClipPlanes();
 
         this.shaderPassInfo = other.shaderPassInfo;
         this.jitter = other.jitter;
+        this.exposureScale = other.exposureScale;
 
         this._projMatDirty = true;
 
@@ -698,7 +1057,7 @@ class Camera {
     _enableRenderPassColorGrab(device, enable) {
         if (enable) {
             if (!this.renderPassColorGrab) {
-                this.renderPassColorGrab = new FramePassColorGrab(device);
+                this.renderPassColorGrab = new FramePassColorGrab(device, this);
             }
         } else {
             this.renderPassColorGrab?.destroy();
@@ -726,11 +1085,11 @@ class Camera {
 
     /**
      * Refreshes the derived per-view matrices of all {@link Camera#xrViews}, using this camera's
-     * parent world transform. The renderer (and the gsplat passes, which run earlier in the frame)
+     * parent world transform. The renderer, the gsplat passes and {@link Camera#updateXrFrustum}
      * call this before reading the per-view matrices.
      *
      * Note: this recomputes on every call. Within a frame the parent transform is stable, so the
-     * 2-3 calls/frame could be collapsed to a single recompute by guarding on
+     * several calls per frame could be collapsed to a single recompute by guarding on
      * `device.renderVersion` (as {@link Camera#_storeShaderMatrices} does) - left as a future
      * optimization, as it needs checking against cameras that render multiple times per frame
      * (e.g. multiple render targets).
@@ -763,6 +1122,10 @@ class Camera {
             return false;
         }
 
+        // culling runs before the renderer refreshes the derived per-view matrices, so refresh them
+        // here, for the current pose of the views and transform of the camera's parent
+        this.updateViewTransforms();
+
         // first view establishes the base frustum
         _xrViewProjMat.mul2(views[0].projMat, views[0].viewOffMat);
         this.frustum.setFromMat4(_xrViewProjMat);
@@ -774,6 +1137,69 @@ class Camera {
             this.frustum.add(_xrViewFrustum);
         }
         return true;
+    }
+
+    /**
+     * Evaluates the projection matrix of the combined (VIEW_CENTER) view, the way the renderer
+     * uses it: {@link Camera#projectionMatrix}, with {@link Camera#calculateProjection} applied to
+     * it when set. Neither the flipY / depth range adjustment of
+     * {@link Camera.applyShaderProjectionTransform} nor any jitter is applied.
+     *
+     * @returns {Mat4} The projection matrix of the camera, which calculateProjection updates in
+     * place.
+     * @ignore
+     */
+    _centerProjection() {
+        const projMat = this.projectionMatrix;
+        if (this.calculateProjection) {
+            this.calculateProjection(projMat, VIEW_CENTER);
+        }
+        return projMat;
+    }
+
+    /**
+     * Evaluates the projection matrix of the combined (VIEW_CENTER) view the renderer gives the
+     * shaders of this camera: {@link Camera#_centerProjection}, with the flipY and depth range
+     * adjustment of {@link Camera.applyShaderProjectionTransform}, and the depth of reverse-z when
+     * the camera renders with it (see {@link Camera#reverseZActive}). The jitter is not applied.
+     *
+     * @param {boolean} flipY - The flipY of the render target rendered to.
+     * @param {Mat4} out - Receives the matrix.
+     * @returns {Mat4} The out matrix.
+     * @ignore
+     */
+    _centerShaderProjection(flipY, out) {
+        Camera.applyShaderProjectionTransform(this._centerProjection(), out, flipY, this.device.isWebGPU);
+
+        // reverse-z: the depth of a built-in projection is computed from the clip planes, which
+        // keeps the far plane in place with a small near clip and a large far clip, while a
+        // projection the application calculates is reversed from its own terms
+        if (this.reverseZActive) {
+            if (this.calculateProjection) {
+                Camera.reverseClipDepth(out, out);
+            } else {
+                Camera.setReverseZDepth(out, this.projection === PROJECTION_PERSPECTIVE, this.nearClip, this.farClip);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Evaluates the inverse view matrix of the combined (VIEW_CENTER) view, the way the renderer
+     * uses it: from {@link Camera#calculateTransform} when set, otherwise from the world position
+     * and rotation of the camera's node, without its scale.
+     *
+     * @param {Mat4} out - Receives the matrix.
+     * @returns {Mat4} The out matrix.
+     * @ignore
+     */
+    _centerViewInverse(out) {
+        if (this.calculateTransform) {
+            this.calculateTransform(out, VIEW_CENTER);
+        } else {
+            out.setTRS(this._node.getPosition(), this._node.getRotation(), Vec3.ONE);
+        }
+        return out;
     }
 
     /**
@@ -791,21 +1217,9 @@ class Camera {
             return;
         }
 
-        const projMat = this.projectionMatrix;
-        if (this.calculateProjection) {
-            this.calculateProjection(projMat, VIEW_CENTER);
-        }
-
-        if (this.calculateTransform) {
-            this.calculateTransform(_frustumViewInvMat, VIEW_CENTER);
-        } else {
-            const pos = this._node.getPosition();
-            const rot = this._node.getRotation();
-            _frustumViewInvMat.setTRS(pos, rot, Vec3.ONE);
-        }
-        _frustumViewMat.copy(_frustumViewInvMat).invert();
-
-        _frustumViewProjMat.mul2(projMat, _frustumViewMat);
+        const projMat = this._centerProjection();
+        const viewMat = this._centerViewInverse(_frustumViewMat).invert();
+        _frustumViewProjMat.mul2(projMat, viewMat);
         this.frustum.setFromMat4(_frustumViewProjMat);
     }
 

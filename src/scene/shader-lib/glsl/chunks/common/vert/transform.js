@@ -1,6 +1,6 @@
 export default /* glsl */`
 #ifdef PIXELSNAP
-uniform vec4 uScreenSize;
+uniform vec4 screen_size;
 #endif
 
 #ifdef SCREENSPACE
@@ -30,7 +30,12 @@ vec4 evalWorldPosition(vec3 vertexPosition, mat4 modelMatrix) {
     vec4 posW = modelMatrix * vec4(localPos, 1.0);
 
     #ifdef SCREENSPACE
-        posW.zw = vec2(0.0, 1.0);
+        // the clip depth of the near plane on WebGPU, which reverse-z moves to 1
+        #ifdef REVERSE_Z
+            posW.zw = vec2(1.0, 1.0);
+        #else
+            posW.zw = vec2(0.0, 1.0);
+        #endif
     #endif
 
     return posW;
@@ -60,9 +65,9 @@ vec4 getPosition() {
         #ifdef PIXELSNAP
             // snap vertex to a pixel boundary
             screenPos.xy = (screenPos.xy * 0.5) + 0.5;
-            screenPos.xy *= uScreenSize.xy;
+            screenPos.xy *= screen_size.xy;
             screenPos.xy = floor(screenPos.xy);
-            screenPos.xy *= uScreenSize.zw;
+            screenPos.xy *= screen_size.zw;
             screenPos.xy = (screenPos.xy * 2.0) - 1.0;
         #endif
     #endif

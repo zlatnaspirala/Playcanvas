@@ -4,7 +4,7 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
-      - "v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+.sha-[0-9a-f]+"
       - "v[0-9]+.[0-9]+.[0-9]+-preview.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+"
 
@@ -12,7 +12,7 @@ jobs:
   publish:
     name: Publish
     runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'playcanvas' }}
+    if: github.repository == 'playcanvas/engine'
     permissions:
       contents: read
       id-token: write
@@ -23,7 +23,7 @@ jobs:
       - name: Set up Node.js 24.x
         uses: actions/setup-node@v7
         with:
-          node-version: 24.x
+          node-version: 26.x
           cache: "npm"
           registry-url: "https://registry.npmjs.org/"
 
@@ -73,11 +73,37 @@ jobs:
           fi
           npm publish --tag $tag --provenance
 
-      - name: Write version
-        run: echo "${{ env.VERSION }}" > version.txt
+  # npm publish is asynchronous: it returns as soon as the tarball is accepted ("Your package
+  # is being processed and may take a few minutes to become available"), so the job above going
+  # green no longer means the version is on the registry - it can lag by many minutes, and a
+  # publish that is rejected during processing would leave this workflow green having shipped
+  # nothing. This job holds the run open until the version actually resolves, so the workflow's
+  # conclusion means "published" for anyone reading the run. It is a separate job so a timeout
+  # can be re-run on its own without re-running the build and re-attempting a publish that would
+  # now conflict.
+  await-npm:
+    name: Await npm
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Parse tag name
+        run: |
+          TAG_NAME=${GITHUB_REF#refs/tags/}
+          echo "VERSION=${TAG_NAME/v/}" >> $GITHUB_ENV
 
-      - name: Upload version
-        uses: actions/upload-artifact@v7
-        with:
-          name: version
-          path: version.txt
+      - name: Wait for npm
+        run: |
+          url="https://registry.npmjs.org/playcanvas/${{ env.VERSION }}"
+          for i in $(seq 1 120); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -H 'Cache-Control: no-cache' "$url" || true)
+            if [ "$code" = "200" ]; then
+              echo "playcanvas@${{ env.VERSION }} is available on npm"
+              exit 0
+            fi
+            echo "Not on npm yet (HTTP $code), retrying in 15s ($i/120)"
+            sleep 15
+          done
+          echo "Timed out waiting for playcanvas@${{ env.VERSION }} to appear on npm"
+          exit 1

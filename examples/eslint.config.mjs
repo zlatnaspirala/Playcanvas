@@ -1,4 +1,4 @@
-import playcanvasConfig from '@playcanvas/eslint-config/legacy';
+import javascriptConfig from '@playcanvas/eslint-config/javascript';
 import eslintConfigPrettier from 'eslint-config-prettier/flat';
 import globals from 'globals';
 
@@ -15,11 +15,14 @@ const booleanFlags = new Set([
     'HIDDEN',
     'NO_DEVICE_SELECTOR',
     'NO_MINISTATS',
+    'NO_INSPECTOR',
+    'CREDITS_HIDDEN',
     'WEBGPU_DISABLED',
     'WEBGPU_BARE_DISABLED',
-    'WEBGL_DISABLED'
+    'WEBGL_DISABLED',
+    'WEBGL_BARE_DISABLED'
 ]);
-const engineTypes = new Set(['development', 'performance', 'debug']);
+const engineTypes = new Set(['development', 'debug']);
 const preferredDeviceTypes = new Set(['webgpu', 'webgl2']);
 const creditFields = ['title', 'author', 'source', 'license'];
 const requiredCreditFields = ['title', 'author'];
@@ -513,7 +516,7 @@ const examplesPlugin = {
 };
 
 export default [
-    ...playcanvasConfig,
+    ...javascriptConfig,
     {
         files: ['**/*.js', '**/*.mjs', '**/*.jsx'],
         languageOptions: {
@@ -580,7 +583,7 @@ export default [
         }
     },
     {
-        files: ['src/examples/**/*.example.mjs'],
+        files: ['src/examples/**/example.mjs'],
         rules: {
             'examples/asset-loader-top-level-await': 'error',
             'examples/config-block-at-top': 'error',

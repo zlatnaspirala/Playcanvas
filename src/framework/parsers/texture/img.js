@@ -14,6 +14,8 @@ import { TextureParser } from './texture.js';
 
 /**
  * Parser for browser-supported image formats.
+ *
+ * @category Graphics
  */
 class ImgParser extends TextureParser {
     constructor(registry, device) {
@@ -75,9 +77,7 @@ class ImgParser extends TextureParser {
     open(url, data, device, textureOptions = {}) {
         const texture = new Texture(device, {
             name: url,
-            // #if _PROFILER
             profilerHint: TEXHINT_ASSET,
-            // #endif
             width: data.width,
             height: data.height,
             format: PIXELFORMAT_RGBA8,

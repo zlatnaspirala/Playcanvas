@@ -17,9 +17,24 @@ import { SingleContactResult } from './single-contact-result.js';
  * @import { AppBase } from '../../app-base.js'
  * @import { CollisionComponent } from '../collision/component.js'
  * @import { Entity } from '../../entity.js'
- * @import { PhysicsContactPair, PhysicsWorld } from '../../physics/physics-world.js'
+ * @import { PhysicsBody } from '../../physics/physics-body.js'
+ * @import { PhysicsContactListener, PhysicsContactPair, PhysicsWorld } from '../../physics/physics-world.js'
  * @import { RaycastResult } from './raycast-result.js'
  * @import { Trigger } from '../collision/trigger.js'
+ */
+
+/**
+ * Options of the `rigidbody` component accepted by {@link RigidBodyComponentSystem} that differ
+ * from the properties of {@link RigidBodyComponent}. Each replaces the same-named property of the
+ * options that {@link Entity#addComponent} derives from the component class; see
+ * {@link ComponentOptionsOverrides}.
+ *
+ * @typedef {object} RigidBodyComponentOptionsOverrides
+ * @property {Vec3 | number[]} [angularFactor] - Same as {@link RigidBodyComponent#angularFactor},
+ * also accepting an `[x, y, z]` array.
+ * @property {Vec3 | number[]} [linearFactor] - Same as {@link RigidBodyComponent#linearFactor},
+ * also accepting an `[x, y, z]` array.
+ * @ignore
  */
 
 const _properties = [
@@ -30,6 +45,7 @@ const _properties = [
     'angularFactor',
     'friction',
     'rollingFriction',
+    'gravityScale',
     'restitution',
     'type',
     'group',
@@ -38,14 +54,20 @@ const _properties = [
 
 /**
  * The RigidBodyComponentSystem manages the physics simulation for all rigid body components
- * in the application. It creates and maintains the underlying Ammo.js physics world, handles
- * physics object creation and destruction, performs physics raycasting, detects and reports
- * collisions, and updates the transforms of entities with rigid bodies after each physics step.
+ * in the application and is accessed as `app.systems.rigidbody`. It owns the physics world,
+ * creates and destroys the bodies behind rigid body and collision components, steps the
+ * simulation once per frame and writes the resulting transforms back to their entities. It also
+ * holds global settings such as {@link RigidBodyComponentSystem#gravity}, performs raycasts
+ * and reports collisions.
  *
- * The system controls global physics settings like gravity and provides methods for raycasting
- * and collision detection.
+ * The system is only functional once a physics backend is installed: either by supplying
+ * {@link AppOptions#physicsWorld} when creating the application, or automatically when the
+ * application has loaded the Ammo.js {@link WasmModule}. Use a recent Ammo.js build: mesh
+ * colliders only follow entity scale with a build that exposes `btScaledBvhTriangleMeshShape`.
  *
- * This system is only functional if your application has loaded the Ammo.js {@link WasmModule}.
+ * Set {@link RigidBodyComponentSystem#timeScale} to slow the simulation down, speed it up or
+ * pause it, for example while a pause menu is open, and call
+ * {@link RigidBodyComponentSystem#step} to advance it manually.
  *
  * @category Physics
  */
@@ -72,14 +94,57 @@ class RigidBodyComponentSystem extends ComponentSystem {
     fixedTimeStep = 1 / 60;
 
     /**
+     * Scales the time the simulation is advanced by each frame. Defaults to 1. Values below 1
+     * run physics in slow motion and values above 1 speed it up. 0 pauses the simulation: the
+     * system stops advancing it, bodies freeze in place, entity transforms are no longer driven
+     * by their bodies and no contact or trigger events fire. The rest of the application keeps
+     * running, so this suits a pause menu or inventory screen that must stay interactive while
+     * the game world stands still. Negative values are treated as 0.
+     *
+     * This scale is applied on top of {@link AppBase#timeScale}. The simulation can still be
+     * advanced manually with {@link RigidBodyComponentSystem#step} while paused, for example to
+     * drive it from a custom time source.
+     *
+     * How slow motion below one fixed substep per frame looks depends on the backend: the Ammo
+     * backend interpolates body transforms between substeps so motion stays smooth, while other
+     * backends may only move bodies on the frames in which a substep runs. Fast forward is
+     * limited by the maximum number of substeps the simulation may take per frame, beyond which
+     * it runs slower than requested.
+     *
+     * Forces applied with {@link RigidBodyComponent#applyForce} while paused accumulate on the
+     * body and are applied together on the next step, because forces are only cleared when the
+     * simulation steps. Impulses and velocity changes take effect immediately.
+     *
+     * @example
+     * // Freeze the game world while the pause menu is open
+     * app.systems.rigidbody.timeScale = 0;
+     * @example
+     * // Run physics at quarter speed for a slow motion effect
+     * app.systems.rigidbody.timeScale = 0.25;
+     */
+    timeScale = 1;
+
+    /**
      * The world space vector representing global gravity in the physics simulation. Defaults to
      * [0, -9.81, 0] which is an approximation of the gravitational force on Earth.
+     *
+     * The value is applied to the physics backend at the start of the next step, whether the
+     * vector is modified in place or replaced with a new one.
      *
      * @example
      * // Set the gravity in the physics world to simulate a planet with low gravity
      * app.systems.rigidbody.gravity = new Vec3(0, -3.7, 0);
      */
     gravity = new Vec3(0, -9.81, 0);
+
+    /**
+     * The gravity most recently applied to the physics backend. Compared against gravity each
+     * step so the backend is only updated when the value changes.
+     *
+     * @type {Vec3}
+     * @private
+     */
+    _appliedGravity = new Vec3();
 
     /**
      * @type {PhysicsWorld|null}
@@ -112,6 +177,62 @@ class RigidBodyComponentSystem extends ComponentSystem {
     _compounds = [];
 
     /**
+     * The contact listener installed on the physics backend. It forwards each contact pass to
+     * this system, which keeps the listener methods private.
+     *
+     * @type {PhysicsContactListener}
+     * @private
+     */
+    _contactListener = {
+        onContactsBegin: () => this.onContactsBegin(),
+        onContactPair: pair => this.onContactPair(pair),
+        onContactsEnd: () => this.onContactsEnd()
+    };
+
+    /**
+     * The frame stats that record the duration of each physics step.
+     *
+     * @private
+     */
+    _stats;
+
+    /**
+     * @type {ObjectPool<typeof ContactPoint>|null}
+     * @private
+     */
+    contactPointPool = null;
+
+    /**
+     * @type {ObjectPool<typeof ContactResult>|null}
+     * @private
+     */
+    contactResultPool = null;
+
+    /**
+     * @type {ObjectPool<typeof SingleContactResult>|null}
+     * @private
+     */
+    singleContactResultPool = null;
+
+    /**
+     * The entities touched by each entity with contact or trigger events as of the last contact
+     * pass, keyed by the GUID of the entity.
+     *
+     * @type {Object<string, { entity: Entity, others: Entity[] }>}
+     * @private
+     */
+    collisions = {};
+
+    /**
+     * The entities touched by each entity in the contact pass in progress, keyed like
+     * collisions.
+     *
+     * @type {Object<string, { entity: Entity, others: Entity[] }>}
+     * @private
+     */
+    frameCollisions = {};
+
+    /**
      * Create a new RigidBodyComponentSystem.
      *
      * @param {AppBase} app - The Application.
@@ -125,33 +246,27 @@ class RigidBodyComponentSystem extends ComponentSystem {
 
         this.ComponentType = RigidBodyComponent;
 
-        this.contactPointPool = null;
-        this.contactResultPool = null;
-        this.singleContactResultPool = null;
-
-        this.collisions = {};
-        this.frameCollisions = {};
-
         this.on('beforeremove', this.onBeforeRemove, this);
+        this.on('remove', this.onRemove, this);
     }
 
     /**
-     * Called once Ammo has been loaded. Responsible for creating the physics world.
+     * Called once application libraries have loaded. Creates the Ammo backend when the Ammo
+     * global is present and no backend was injected via {@link AppOptions#physicsWorld}.
      *
      * @ignore
      */
     onLibraryLoaded() {
         if (!this._world && typeof Ammo !== 'undefined') {
-            this.setPhysicsWorld(new AmmoPhysicsWorld({ contactListener: this }));
-        } else if (!this._world) {
-            // Unbind the update function if we haven't loaded Ammo by now
-            this.app.systems.off('update', this.onUpdate, this);
+            this.setPhysicsWorld(new AmmoPhysicsWorld());
         }
     }
 
     /**
-     * Installs a physics backend. Used internally for Ammo auto-detection and by tests to
-     * inject a NullPhysicsWorld. A backend can be installed at most once.
+     * Installs a physics backend, applies the current gravity to it and registers the system's
+     * contact listener with it. Called by
+     * {@link AppBase#init} when {@link AppOptions#physicsWorld} is supplied, and internally by
+     * Ammo auto-detection. A backend can be installed at most once.
      *
      * @param {PhysicsWorld} world - The physics backend.
      * @ignore
@@ -159,6 +274,12 @@ class RigidBodyComponentSystem extends ComponentSystem {
     setPhysicsWorld(world) {
         Debug.assert(!this._world, 'RigidBodyComponentSystem#setPhysicsWorld: a physics world is already installed.');
         this._world = world;
+        world.contactListener = this._contactListener;
+
+        // give the backend the current gravity before any bodies are added; step() re-applies it
+        // whenever the value changes
+        this._appliedGravity.copy(this.gravity);
+        world.setGravity(this.gravity);
 
         this.contactPointPool = new ObjectPool(ContactPoint, 1);
         this.contactResultPool = new ObjectPool(ContactResult, 1);
@@ -168,18 +289,22 @@ class RigidBodyComponentSystem extends ComponentSystem {
     }
 
     /**
-     * The installed physics backend, or null when no physics library has loaded.
+     * Gets the installed physics backend, or null when no backend is installed. Supply a
+     * backend via {@link AppOptions#physicsWorld}, or load the Ammo.js library to have one
+     * installed automatically.
      *
      * @type {PhysicsWorld|null}
-     * @ignore
+     * @alpha
      */
     get physicsWorld() {
         return this._world;
     }
 
     /**
-     * The native physics world - btDiscreteDynamicsWorld when the Ammo backend is active,
-     * null otherwise.
+     * The physics backend's native world - a btDiscreteDynamicsWorld with the Ammo backend - or
+     * null if no backend is installed or it has no native world. Same as
+     * {@link PhysicsWorld#nativeWorld}. An unsupported escape hatch for native functionality the
+     * engine does not expose: code that uses it only works with that physics backend.
      *
      * @type {*}
      * @ignore
@@ -188,22 +313,47 @@ class RigidBodyComponentSystem extends ComponentSystem {
         return this._world?.nativeWorld ?? null;
     }
 
-    /** @ignore */
+    /**
+     * The Ammo backend's native btDefaultCollisionConfiguration, or null with any other backend
+     * or none. An unsupported escape hatch: code that uses it only works with the Ammo backend.
+     *
+     * @type {*}
+     * @ignore
+     */
     get collisionConfiguration() {
         return this._world?.collisionConfiguration ?? null;
     }
 
-    /** @ignore */
+    /**
+     * The Ammo backend's native btCollisionDispatcher, or null with any other backend or none.
+     * An unsupported escape hatch: code that uses it only works with the Ammo backend.
+     *
+     * @type {*}
+     * @ignore
+     */
     get dispatcher() {
         return this._world?.dispatcher ?? null;
     }
 
-    /** @ignore */
+    /**
+     * The Ammo backend's native btDbvtBroadphase, or null with any other backend or none. An
+     * unsupported escape hatch: code that uses it only works with the Ammo backend.
+     *
+     * @type {*}
+     * @ignore
+     */
     get overlappingPairCache() {
         return this._world?.overlappingPairCache ?? null;
     }
 
-    /** @ignore */
+    /**
+     * The Ammo backend's native btSequentialImpulseConstraintSolver, or null with any other
+     * backend or none. An unsupported escape hatch: code that uses it only works with the Ammo
+     * backend.
+     *
+     * @type {*}
+     * @ignore
+     */
     get solver() {
         return this._world?.solver ?? null;
     }
@@ -237,6 +387,13 @@ class RigidBodyComponentSystem extends ComponentSystem {
         return this.addComponent(clone, data);
     }
 
+    /**
+     * Disables a component that is being removed and destroys its body.
+     *
+     * @param {Entity} entity - The entity the component is being removed from.
+     * @param {RigidBodyComponent} component - The component being removed.
+     * @private
+     */
     onBeforeRemove(entity, component) {
         if (component.enabled) {
             component.enabled = false;
@@ -248,10 +405,47 @@ class RigidBodyComponentSystem extends ComponentSystem {
         }
     }
 
+    /**
+     * Called once the component is gone from its entity. A collision component left behind
+     * supplied the body's shape; without a body it is a trigger volume, or a child of an
+     * enclosing compound, so it is rebuilt into that role. The pairs the body was touching are
+     * forgotten first: they belong to the old role, and a trigger built over an overlap that is
+     * still in progress has to report it as new. Nothing is rebuilt while the entity itself is
+     * being destroyed, since the collision component is about to go as well.
+     *
+     * @param {Entity} entity - The entity the component was removed from.
+     * @private
+     */
+    onRemove(entity) {
+        if (entity._destroying || !this._world) {
+            return;
+        }
+
+        const collision = entity.collision;
+        if (collision) {
+            this.clearEntityCollisions(entity);
+            collision.system.recreatePhysicalShapes(collision);
+        }
+    }
+
+    /**
+     * Adds a body to the simulation with the given collision group and mask.
+     *
+     * @param {PhysicsBody} body - The body to add.
+     * @param {number} group - The collision group bits.
+     * @param {number} mask - The collision mask bits.
+     * @private
+     */
     addBody(body, group, mask) {
         this._world.addBody(body, group, mask);
     }
 
+    /**
+     * Removes a body from the simulation.
+     *
+     * @param {PhysicsBody} body - The body to remove.
+     * @private
+     */
     removeBody(body) {
         this._world.removeBody(body);
     }
@@ -274,18 +468,26 @@ class RigidBodyComponentSystem extends ComponentSystem {
 
                 switch (component._type) {
                     case BODYTYPE_DYNAMIC:
+                        // adding a body to the world hands it the world gravity, so a scaled
+                        // body takes its own value afterwards
+                        if (component._gravityScale !== 1) {
+                            body.setGravityScale(component._gravityScale);
+                        }
                         this._dynamic.push(component);
                         component.syncEntityToBody();
                         break;
                     case BODYTYPE_KINEMATIC:
                         this._kinematic.push(component);
+                        component.syncEntityToBody();
                         break;
                     case BODYTYPE_STATIC:
                         component.syncEntityToBody();
                         break;
                 }
 
-                if (entity.collision.type === 'compound') {
+                // a static body's shape only changes when it is rebuilt, so its compound children
+                // are not tracked per step
+                if (entity.collision.type === 'compound' && component._type !== BODYTYPE_STATIC) {
                     this._compounds.push(entity.collision);
                 }
 
@@ -383,27 +585,48 @@ class RigidBodyComponentSystem extends ComponentSystem {
      * @param {object} [options] - The additional options for the raycasting.
      * @param {number} [options.filterCollisionGroup] - Collision group to apply to the raycast.
      * @param {number} [options.filterCollisionMask] - Collision mask to apply to the raycast.
+     * @param {boolean} [options.hitBackFaces] - Whether the ray can hit the back faces of mesh
+     * colliders, which face away from the ray: the far side of a closed mesh, or the first surface
+     * met by a ray starting inside one. A back-face hit reports a normal flipped to face the start
+     * of the ray. Other collision shapes never report back-face hits. Defaults to true.
      * @param {any[]} [options.filterTags] - Tags filters. Defined the same way as a {@link Tags#has}
      * query but within an array.
      * @param {Function} [options.filterCallback] - Custom function to use to filter entities.
      * Must return true to proceed with result. Takes one argument: the entity to evaluate.
      *
-     * @returns {RaycastResult|null} The result of the raycasting or null if there was no hit.
+     * @returns {RaycastResult|null} The result of the raycasting, or null if there was no hit or
+     * no physics backend is installed.
      */
     raycastFirst(start, end, options = {}) {
-        // Tags and custom callback can only be performed by looking at all results.
-        if (options.filterTags || options.filterCallback) {
-            options.sort = true;
-            return this.raycastAll(start, end, options)[0] || null;
+        const world = this._world;
+        if (!world) {
+            Debug.warnOnce('RigidBodyComponentSystem#raycastFirst: no physics backend is installed, so the ray cannot hit anything.');
+            return null;
         }
 
-        return this._world.raycastFirst(start, end, options);
+        // Tags and custom callback can only be performed by looking at all results - keep the
+        // closest one, without sorting them or writing a sort flag into the caller's options
+        if (options.filterTags || options.filterCallback) {
+            const results = this.raycastAll(start, end, options);
+
+            let closest = null;
+            for (let i = 0; i < results.length; i++) {
+                const result = results[i];
+                if (!closest || result.hitFraction < closest.hitFraction) {
+                    closest = result;
+                }
+            }
+            return closest;
+        }
+
+        return world.raycastFirst(start, end, options);
     }
 
     /**
      * Raycast the world and return all entities the ray hits. It returns an array of
      * {@link RaycastResult}, one for each hit. If no hits are detected, the returned array will be
-     * of length 0. Results are sorted by distance with closest first.
+     * of length 0. Results are returned in no particular order unless `options.sort` is true, in
+     * which case they are sorted by distance with the closest first.
      *
      * @param {Vec3} start - The world space point where the ray starts.
      * @param {Vec3} end - The world space point where the ray ends.
@@ -412,12 +635,17 @@ class RigidBodyComponentSystem extends ComponentSystem {
      * first. Defaults to false.
      * @param {number} [options.filterCollisionGroup] - Collision group to apply to the raycast.
      * @param {number} [options.filterCollisionMask] - Collision mask to apply to the raycast.
+     * @param {boolean} [options.hitBackFaces] - Whether the ray can hit the back faces of mesh
+     * colliders, which face away from the ray: the far side of a closed mesh, or the first surface
+     * met by a ray starting inside one. A back-face hit reports a normal flipped to face the start
+     * of the ray. Other collision shapes never report back-face hits. Defaults to true.
      * @param {any[]} [options.filterTags] - Tags filters. Defined the same way as a {@link Tags#has}
      * query but within an array.
      * @param {Function} [options.filterCallback] - Custom function to use to filter entities.
      * Must return true to proceed with result. Takes the entity to evaluate as argument.
      *
-     * @returns {RaycastResult[]} An array of raycast hit results (0 length if there were no hits).
+     * @returns {RaycastResult[]} An array of raycast hit results (0 length if there were no hits
+     * or no physics backend is installed).
      *
      * @example
      * // Return all results of a raycast between 0, 2, 2 and 0, -2, -2
@@ -435,6 +663,12 @@ class RigidBodyComponentSystem extends ComponentSystem {
      *     filterCallback: (entity) => entity && entity.camera
      * });
      * @example
+     * // Return all results of a raycast between 0, 2, 2 and 0, -2, -2, skipping the back faces
+     * // of mesh colliders so a ray through a closed mesh hits it only where it enters
+     * const hits = this.app.systems.rigidbody.raycastAll(new Vec3(0, 2, 2), new Vec3(0, -2, -2), {
+     *     hitBackFaces: false
+     * });
+     * @example
      * // Return all results of a raycast between 0, 2, 2 and 0, -2, -2
      * // where hit entity is tagged with (`carnivore` AND `mammal`) OR (`carnivore` AND `reptile`)
      * // and the entity has an `anim` component
@@ -447,7 +681,13 @@ class RigidBodyComponentSystem extends ComponentSystem {
      * });
      */
     raycastAll(start, end, options = {}) {
-        const results = this._world.raycastAll(start, end, options);
+        const world = this._world;
+        if (!world) {
+            Debug.warnOnce('RigidBodyComponentSystem#raycastAll: no physics backend is installed, so the ray cannot hit anything.');
+            return [];
+        }
+
+        const results = world.raycastAll(start, end, options);
 
         if (options.sort) {
             results.sort((a, b) => a.hitFraction - b.hitFraction);
@@ -484,7 +724,8 @@ class RigidBodyComponentSystem extends ComponentSystem {
 
     /**
      * Allocates a pooled contact point that is the given one seen from the other body's
-     * perspective.
+     * perspective: the points swap sides and the normal flips, so that it points away from body
+     * A's surface just as the forward normal points away from body B's.
      *
      * @param {ContactPoint} forward - The contact point from body A's perspective.
      * @returns {ContactPoint} The reversed contact point.
@@ -496,11 +737,20 @@ class RigidBodyComponentSystem extends ComponentSystem {
         contact.localPointOther.copy(forward.localPoint);
         contact.point.copy(forward.pointOther);
         contact.pointOther.copy(forward.point);
-        contact.normal.copy(forward.normal);
+        contact.normal.copy(forward.normal).mulScalar(-1);
         contact.impulse = forward.impulse;
         return contact;
     }
 
+    /**
+     * Allocates a pooled result for the global contact event from a contact point.
+     *
+     * @param {Entity} a - The first entity involved in the contact.
+     * @param {Entity} b - The second entity involved in the contact.
+     * @param {ContactPoint} contactPoint - The contact point, from the first entity's perspective.
+     * @returns {SingleContactResult} The result.
+     * @private
+     */
     _createSingleContactResult(a, b, contactPoint) {
         const result = this.singleContactResultPool.allocate();
 
@@ -516,6 +766,14 @@ class RigidBodyComponentSystem extends ComponentSystem {
         return result;
     }
 
+    /**
+     * Allocates a pooled result for the contact events of one entity.
+     *
+     * @param {Entity} other - The other entity involved in the contact.
+     * @param {ContactPoint[]} contacts - The contact points, from the entity's perspective.
+     * @returns {ContactResult} The result.
+     * @private
+     */
     _createContactResult(other, contacts) {
         const result = this.contactResultPool.allocate();
         result.other = other;
@@ -606,20 +864,20 @@ class RigidBodyComponentSystem extends ComponentSystem {
     }
 
     /**
-     * Called by the physics backend when a contact pass begins.
+     * Called through the contact listener when the physics backend begins a contact pass.
      *
-     * @ignore
+     * @private
      */
     onContactsBegin() {
         this.frameCollisions = {};
     }
 
     /**
-     * Called by the physics backend for each contacting pair. Fires the trigger and collision
-     * events.
+     * Called through the contact listener for each contacting pair the physics backend reports.
+     * Fires the trigger and collision events.
      *
      * @param {PhysicsContactPair} pair - The contacting pair. Only valid during the call.
-     * @ignore
+     * @private
      */
     onContactPair(pair) {
         const e0 = pair.entityA;
@@ -736,10 +994,10 @@ class RigidBodyComponentSystem extends ComponentSystem {
     }
 
     /**
-     * Called by the physics backend when a contact pass ends. Fires collisionend/triggerleave
-     * events for lost contacts and frees the pooled results.
+     * Called through the contact listener when the physics backend ends a contact pass. Fires
+     * collisionend/triggerleave events for lost contacts and frees the pooled results.
      *
-     * @ignore
+     * @private
      */
     onContactsEnd() {
         // check for collisions that no longer exist and fire events
@@ -751,13 +1009,60 @@ class RigidBodyComponentSystem extends ComponentSystem {
         this.singleContactResultPool.freeAll();
     }
 
-    onUpdate(dt) {
+    /**
+     * Advances the physics simulation by dt seconds. Synchronizes triggers, compound shapes and
+     * kinematic bodies from their entities, steps the backend in fixed-length substeps (up to a
+     * maximum number per call), writes the resulting transforms of dynamic bodies back to their
+     * entities and fires contact and trigger events.
+     *
+     * The system calls this once per frame with the frame delta time multiplied by
+     * {@link RigidBodyComponentSystem#timeScale}, unless that is 0. Call it directly to step the
+     * simulation manually: to advance it while paused, to fast forward it by stepping several
+     * times in one frame, or to drive it from a custom time source. Automatic stepping continues
+     * while timeScale is above 0, so calling this every frame as well advances the simulation
+     * twice per frame. Set timeScale to 0 first when taking over stepping entirely. The delta is
+     * used as given, without applying timeScale. Does nothing when no physics backend is
+     * installed.
+     *
+     * @param {number} dt - The amount of time to advance the simulation by, in seconds.
+     * @example
+     * // Pause automatic stepping and advance the simulation by 1/60 s per key press
+     * const physics = app.systems.rigidbody;
+     * physics.timeScale = 0;
+     * app.keyboard.on('keydown', (event) => {
+     *     if (event.key === KEY_SPACE) {
+     *         physics.step(1 / 60);
+     *     }
+     * });
+     */
+    step(dt) {
+        const world = this._world;
+        if (!world) return;
+
         let i, len;
 
         this._stats.physicsStart = now();
 
-        // Check to see whether we need to update gravity on the physics world
-        this._world.setGravity(this.gravity);
+        // apply gravity to the backend only when it has changed since it was last applied, so
+        // in-place edits of the vector are picked up without a backend call every step
+        const gravity = this.gravity;
+        if (!this._appliedGravity.equals(gravity)) {
+            this._appliedGravity.copy(gravity);
+            world.setGravity(gravity);
+
+            // bodies with a gravity scale hold their own copy of the world gravity
+            const dynamic = this._dynamic;
+            for (i = 0, len = dynamic.length; i < len; i++) {
+                const component = dynamic[i];
+                if (component._gravityScale !== 1) {
+                    component._body.setGravityScale(component._gravityScale);
+                }
+            }
+        }
+
+        // rebuild the mesh collision shapes whose entity world scale changed since they were
+        // built, before the trigger and body loops below capture their list lengths
+        this.app.systems.collision?._updateMeshScales();
 
         const triggers = this._triggers;
         for (i = 0, len = triggers.length; i < len; i++) {
@@ -776,7 +1081,7 @@ class RigidBodyComponentSystem extends ComponentSystem {
         }
 
         // Step the physics simulation
-        this._world.step(dt, this.maxSubSteps, this.fixedTimeStep);
+        world.step(dt, this.maxSubSteps, this.fixedTimeStep);
 
         // Update the transforms of all entities referencing a dynamic body
         const dynamic = this._dynamic;
@@ -785,9 +1090,28 @@ class RigidBodyComponentSystem extends ComponentSystem {
         }
 
         // no-op on backends that report contacts from inside step()
-        this._world.flushContacts();
+        world.flushContacts();
 
         this._stats.physicsTime = now() - this._stats.physicsStart;
+    }
+
+    /**
+     * Steps the simulation by the frame delta time scaled by
+     * {@link RigidBodyComponentSystem#timeScale}, or skips the frame entirely when the scale is
+     * 0. Registered on the application's update event when a physics backend is installed.
+     *
+     * @param {number} dt - The frame delta time in seconds.
+     * @private
+     */
+    onUpdate(dt) {
+        const timeScale = this.timeScale;
+        if (!(timeScale > 0)) {
+            // paused: nothing was simulated this frame
+            this._stats.physicsTime = 0;
+            return;
+        }
+
+        this.step(dt * timeScale);
     }
 
     destroy() {
@@ -798,6 +1122,25 @@ class RigidBodyComponentSystem extends ComponentSystem {
         if (this._world) {
             this._world.destroy();
             this._world = null;
+        }
+    }
+
+    /**
+     * Sets the world space gravity. Accepts either a Vec3 or three numbers.
+     *
+     * @param {number|Vec3} x - A Vec3 holding the gravity, or the x-component of the gravity.
+     * @param {number} [y] - The y-component of the gravity.
+     * @param {number} [z] - The z-component of the gravity.
+     * @ignore
+     * @deprecated Use {@link RigidBodyComponentSystem#gravity} instead.
+     */
+    setGravity(x, y, z) {
+        Debug.deprecated('RigidBodyComponentSystem#setGravity is deprecated. Use RigidBodyComponentSystem#gravity instead.');
+
+        if (y === undefined) {
+            this.gravity.copy(x);
+        } else {
+            this.gravity.set(x, y, z);
         }
     }
 }

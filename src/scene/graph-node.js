@@ -86,29 +86,38 @@ function findNode(node, test) {
  */
 
 /**
- * The GraphNode class represents a node within a hierarchical scene graph. Each GraphNode can
- * reference an array of {@link children}. This creates a tree-like structure that is fundamental
- * for organizing and managing the spatial relationships between objects in a 3D scene. This class
- * provides a comprehensive API for manipulating the position, rotation, and scale of nodes both
- * locally (relative to the {@link parent}) and in world space (relative to the {@link Scene}
- * origin).
+ * A GraphNode is a node in the scene graph: a named object with a position, rotation and scale,
+ * and a list of {@link children} whose transforms are expressed relative to it. Nodes form a tree,
+ * and the world transform of any node is its local transform combined with the world transform of
+ * its {@link parent}; the {@link root} has no parent, so its world transform is its local one. The
+ * engine brings every world transform up to date each frame before rendering, so a change to a
+ * parent reaches all of its descendants.
  *
- * During the application's (see {@link AppBase}) main update loop, the engine automatically
- * synchronizes the entire GraphNode hierarchy each frame. This process ensures that the world
- * transformation matrices for all nodes are up-to-date. A node's world transformation matrix is
- * calculated by combining its local transformation matrix (derived from its local position,
- * rotation, and scale) with the world transformation matrix of its parent node. For the scene
- * graph's {@link root} node (which has no parent), its world matrix is simply its local matrix.
- * This hierarchical update mechanism ensures that changes made to a parent node's transform
- * correctly propagate down to all its children and descendants, accurately reflecting their final
- * position, orientation, and scale in the world. This synchronized world transform is essential
- * for systems like rendering and physics.
+ * GraphNode is the base class of {@link Entity}, which adds components, so in practice these
+ * methods are called on entities. The conventions are the same on both:
  *
- * GraphNode is the superclass of {@link Entity}, which is the primary class for creating objects
- * in a PlayCanvas application. For this reason, developers typically interact with the scene
- * hierarchy and transformations through the Entity interface rather than using GraphNode directly.
- * However, GraphNode provides the underlying powerful set of features for hierarchical
- * transformations that Entity leverages.
+ * - Local methods such as {@link setLocalPosition} and {@link getLocalRotation} work relative to
+ * the parent. Their world counterparts, {@link setPosition}, {@link getRotation} and the rest,
+ * account for the whole chain of ancestors.
+ * - Setters accept separate components or a vector or quaternion, and copy the value.
+ * - Getters return the node's internal storage as read-only; clone the result if you need to
+ * keep or modify it.
+ * - Euler angles are in degrees, and {@link forward} is the node's negative Z axis.
+ *
+ * Build the hierarchy with {@link addChild}, {@link insertChild}, {@link removeChild} and
+ * {@link reparent}, and search it with {@link findByName}, {@link findByPath}, {@link findByTag}
+ * and {@link find}. Setting {@link enabled} to false disables the node and its whole subtree.
+ *
+ * @example
+ * // Move a node one unit in its own facing direction, then turn it to face a target
+ * node.translateLocal(0, 0, -1);
+ * node.lookAt(target.getPosition());
+ * @example
+ * // Getters return read-only internal storage: clone before modifying
+ * const start = node.getPosition().clone();
+ * start.y += 1;
+ * node.setPosition(start);
+ * @category Framework
  */
 class GraphNode extends EventHandler {
     /**
@@ -181,6 +190,15 @@ class GraphNode extends EventHandler {
 
     /** @private */
     _dirtyWorld = false;
+
+    /**
+     * The render version of the last frame in which a skinned or morphed mesh instance attached to
+     * this node or one of its descendants was rendered. Used to skip animating characters which are
+     * not visible.
+     *
+     * @ignore
+     */
+    _deformedRenderVersion = -1;
 
     /**
      * Cached value representing the negatively scaled world transform. If the value is 0, this
@@ -398,31 +416,57 @@ class GraphNode extends EventHandler {
 
     // ---- deprecated block start ----
 
+    /**
+     * @deprecated Use GraphNode#children instead.
+     * @ignore
+     */
     getChildren() {
         Debug.deprecated('GraphNode#getChildren is deprecated. Use GraphNode#children instead.');
         return this.children;
     }
 
+    /**
+     * @deprecated Use GraphNode#name instead.
+     * @ignore
+     */
     getName() {
         Debug.deprecated('GraphNode#getName is deprecated. Use GraphNode#name instead.');
         return this.name;
     }
 
+    /**
+     * @deprecated Use GraphNode#path instead.
+     * @ignore
+     */
     getPath() {
         Debug.deprecated('GraphNode#getPath is deprecated. Use GraphNode#path instead.');
         return this.path;
     }
 
+    /**
+     * @deprecated Use GraphNode#root instead.
+     * @ignore
+     */
     getRoot() {
         Debug.deprecated('GraphNode#getRoot is deprecated. Use GraphNode#root instead.');
         return this.root;
     }
 
+    /**
+     * @deprecated Use GraphNode#parent instead.
+     * @returns {GraphNode|null} The parent node, or null if this node has no parent.
+     * @ignore
+     */
     getParent() {
         Debug.deprecated('GraphNode#getParent is deprecated. Use GraphNode#parent instead.');
         return this.parent;
     }
 
+    /**
+     * @deprecated Use GraphNode#name instead.
+     * @param {string} name - The name to set.
+     * @ignore
+     */
     setName(name) {
         Debug.deprecated('GraphNode#setName is deprecated. Use GraphNode#name instead.');
         this.name = name;
@@ -1128,6 +1172,61 @@ class GraphNode extends EventHandler {
         }
     }
 
+    /**
+     * Sets the local space position from the first three values of an array. Used by the
+     * animation system, which applies the animated values as arrays.
+     *
+     * @param {ArrayLike<number>} values - The x, y and z coordinates.
+     * @ignore
+     */
+    setLocalPositionFromArray(values) {
+        const position = this.localPosition;
+        position.x = values[0];
+        position.y = values[1];
+        position.z = values[2];
+
+        if (!this._dirtyLocal) {
+            this._dirtifyLocal();
+        }
+    }
+
+    /**
+     * Sets the local space rotation from the first four values of an array. Used by the
+     * animation system, which applies the animated values as arrays.
+     *
+     * @param {ArrayLike<number>} values - The x, y, z and w components of the quaternion.
+     * @ignore
+     */
+    setLocalRotationFromArray(values) {
+        const rotation = this.localRotation;
+        rotation.x = values[0];
+        rotation.y = values[1];
+        rotation.z = values[2];
+        rotation.w = values[3];
+
+        if (!this._dirtyLocal) {
+            this._dirtifyLocal();
+        }
+    }
+
+    /**
+     * Sets the local space scale from the first three values of an array. Used by the animation
+     * system, which applies the animated values as arrays.
+     *
+     * @param {ArrayLike<number>} values - The x, y and z scale factors.
+     * @ignore
+     */
+    setLocalScaleFromArray(values) {
+        const scale = this.localScale;
+        scale.x = values[0];
+        scale.y = values[1];
+        scale.z = values[2];
+
+        if (!this._dirtyLocal) {
+            this._dirtifyLocal();
+        }
+    }
+
     /** @private */
     _dirtifyLocal() {
         if (!this._dirtyLocal) {
@@ -1135,6 +1234,22 @@ class GraphNode extends EventHandler {
             if (!this._dirtyWorld) {
                 this._dirtifyWorld();
             }
+        }
+    }
+
+    /**
+     * Marks this node and its ancestors as having a skinned or morphed mesh instance rendered in
+     * the frame with the given render version. The walk stops at the first node already marked in
+     * this frame, so only the first mesh instance of a hierarchy walks up to the root.
+     *
+     * @param {number} renderVersion - The render version of the current frame.
+     * @ignore
+     */
+    markDeformedRendered(renderVersion) {
+        let node = this;
+        while (node && node._deformedRenderVersion !== renderVersion) {
+            node._deformedRenderVersion = renderVersion;
+            node = node._parent;
         }
     }
 
@@ -1337,6 +1452,10 @@ class GraphNode extends EventHandler {
      * Add a new child to the child list and update the parent value of the child node.
      * If the node already had a parent, it is removed from its child list.
      *
+     * The child keeps its existing local transform, which is now interpreted relative to the new
+     * parent, so a node placed in world space before being added will appear to move. Set the
+     * transform after adding, or re-apply the world placement with {@link GraphNode#setPosition}.
+     *
      * @param {GraphNode} node - The new child to add.
      * @example
      * const e = new Entity(app);
@@ -1473,6 +1592,10 @@ class GraphNode extends EventHandler {
     /**
      * Remove the node from the child list and update the parent value of the child.
      *
+     * This detaches the node without disabling it: the removed subtree still reports
+     * `enabled === true`, and its lights, cameras, scripts and sounds keep running. Set
+     * `enabled = false` to deactivate a node, or destroy the entity to remove it outright.
+     *
      * @param {GraphNode} child - The node to remove.
      * @example
      * const child = this.entity.children[0];
@@ -1590,6 +1713,11 @@ class GraphNode extends EventHandler {
 
     /**
      * Reorients the graph node so that the negative z-axis points towards the target.
+     *
+     * The up vector must not be parallel to the direction from the node to the target. When it is —
+     * looking straight up or down with the default up vector, or at the node's own position — the
+     * basis is degenerate and the node's rotation is reset to identity, discarding whatever
+     * rotation it already had, with nothing reported. Pass a different up vector in those cases.
      *
      * @overload
      * @param {number} x - X-component of the world space coordinate to look at.

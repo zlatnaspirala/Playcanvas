@@ -38,6 +38,12 @@ class GSplatQuadRenderer extends GSplatRenderer {
     _lastFisheyeEnabled = false;
 
     /** @private */
+    _lastAntiAlias = false;
+
+    /** @private */
+    _lastAntiAliasMixed = false;
+
+    /** @private */
     _lastSourceChunksKey = '';
 
     /** @private */
@@ -80,6 +86,11 @@ class GSplatQuadRenderer extends GSplatRenderer {
         this._internalDefines.add('GSPLAT_INDIRECT_DRAW');
         this._internalDefines.add('GSPLAT_SEPARATE_OPACITY');
         this._internalDefines.add('GSPLAT_FISHEYE');
+        this._internalDefines.add('GSPLAT_AA');
+        this._internalDefines.add('GSPLAT_AA_MIXED');
+        this._internalDefines.add('GSPLAT_NO_FOG');
+        this._internalDefines.add('GSPLAT_NO_TONEMAP');
+        this._internalDefines.add('GSPLAT_OVERDRAW');
 
         this.meshInstance = this.createMeshInstance();
     }
@@ -98,8 +109,8 @@ class GSplatQuadRenderer extends GSplatRenderer {
         const isForward = (renderMode & GSPLAT_FORWARD) !== 0;
         const isShadow = (renderMode & GSPLAT_SHADOW) !== 0;
 
-        // Update mesh instance castShadow state FIRST, before adding to arrays
-        this.meshInstance.castShadow = isShadow;
+        // Update mesh instance castShadows state FIRST, before adding to arrays
+        this.meshInstance.castShadows = isShadow;
 
         // Remove from old arrays if needed
         if (wasForward && !isForward) {
@@ -203,7 +214,7 @@ class GSplatQuadRenderer extends GSplatRenderer {
      * @private
      */
     _injectFormatChunks() {
-        const chunks = this.device.isWebGPU ? this._material.shaderChunks.wgsl : this._material.shaderChunks.glsl;
+        const chunks = this._material.shaderChunks[this.device.shaderLanguage];
         const wbFormat = this.workBuffer.format;
 
         // Use work buffer format for declarations and read code
@@ -283,7 +294,22 @@ class GSplatQuadRenderer extends GSplatRenderer {
         }
     }
 
+    setAntiAlias(antiAlias, mixed) {
+        if (antiAlias !== this._lastAntiAlias || mixed !== this._lastAntiAliasMixed) {
+            this._lastAntiAlias = antiAlias;
+            this._lastAntiAliasMixed = mixed;
+            this._material.setDefine('GSPLAT_AA', antiAlias);
+            this._material.setDefine('GSPLAT_AA_MIXED', mixed);
+            this._material.update();
+        }
+    }
+
     frameUpdate(params) {
+
+        // Whether the splats contribute to the scene depth. This only selects the blend state, as the
+        // write itself is enabled by a define coming from the camera, so it needs no shader rebuild and
+        // can follow the scene setting from frame to frame.
+        this._material.sceneTexturesWrite = params.sceneDepthWrite;
 
         // Update colorRampIntensity parameter every frame when overdraw is enabled
         if (params.colorRamp) {
@@ -310,9 +336,12 @@ class GSplatQuadRenderer extends GSplatRenderer {
         }
 
         const noFog = !params.useFog;
-        if (noFog !== this._lastNoFog) {
+        const noTonemap = !params.useTonemap;
+        if (noFog !== this._lastNoFog || noTonemap !== this._lastNoTonemap) {
             this._lastNoFog = noFog;
+            this._lastNoTonemap = noTonemap;
             this._material.setDefine('GSPLAT_NO_FOG', noFog);
+            this._material.setDefine('GSPLAT_NO_TONEMAP', noTonemap);
             this._material.update();
         }
 

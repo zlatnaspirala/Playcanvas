@@ -1,6 +1,6 @@
 export default /* wgsl */`
 #ifdef PIXELSNAP
-    uniform uScreenSize: vec4f;
+    uniform screen_size: vec4f;
 #endif
 
 #ifdef SCREENSPACE
@@ -31,7 +31,12 @@ fn evalWorldPosition(vertexPosition: vec3f, modelMatrix: mat4x4f) -> vec4f {
     var posW: vec4f = modelMatrix * vec4f(localPos, 1.0);
 
     #ifdef SCREENSPACE
-        posW = vec4f(posW.xy, 0.0, 1.0);
+        // the clip depth of the near plane, which reverse-z moves to 1
+        #ifdef REVERSE_Z
+            posW = vec4f(posW.xy, 1.0, 1.0);
+        #else
+            posW = vec4f(posW.xy, 0.0, 1.0);
+        #endif
     #endif
 
     return posW;
@@ -59,9 +64,9 @@ fn getPosition() -> vec4f {
         #ifdef PIXELSNAP
             // snap vertex to a pixel boundary
             screenPos.xy = (screenPos.xy * 0.5) + 0.5;
-            screenPos.xy *= uniforms.uScreenSize.xy;
+            screenPos.xy *= uniform.screen_size.xy;
             screenPos.xy = floor(screenPos.xy);
-            screenPos.xy *= uniforms.uScreenSize.zw;
+            screenPos.xy *= uniform.screen_size.zw;
             screenPos.xy = (screenPos.xy * 2.0) - 1.0;
         #endif
     #endif

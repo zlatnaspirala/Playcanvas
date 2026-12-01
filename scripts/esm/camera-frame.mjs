@@ -1,19 +1,25 @@
-// Camera Frame v 1.2
+// Camera Frame v 1.4
 
-import { CameraFrame as EngineCameraFrame, Script, Color } from 'playcanvas';
+import {
+    CameraFrame as EngineCameraFrame, Script, Color, Vec3,
+    TONEMAP_LINEAR, TONEMAP_FILMIC, TONEMAP_HEJL, TONEMAP_ACES, TONEMAP_ACES2, TONEMAP_NEUTRAL, TONEMAP_AGX, TONEMAP_AGX_PUNCHY,
+    PIXELFORMAT_RGBA8, PIXELFORMAT_RG11B10F, PIXELFORMAT_RGBA16F, PIXELFORMAT_RGBA32F
+} from 'playcanvas';
 
 /**
  * @import { Asset, Entity } from 'playcanvas';
  */
 
-/** @enum {number} */
+/** @enum {string} */
 const ToneMapping = {
-    LINEAR: 0,  // TONEMAP_LINEAR
-    FILMIC: 1,  // TONEMAP_FILMIC
-    HEJL: 2,    // TONEMAP_HEJL
-    ACES: 3,    // TONEMAP_ACES
-    ACES2: 4,   // TONEMAP_ACES2
-    NEUTRAL: 5  // TONEMAP_NEUTRAL
+    LINEAR: 'linear',
+    FILMIC: 'filmic',
+    HEJL: 'hejl',
+    ACES: 'aces',
+    ACES2: 'aces2',
+    NEUTRAL: 'neutral',
+    AGX: 'agx',
+    AGX_PUNCHY: 'agx-punchy'
 };
 
 /** @enum {string} */
@@ -23,12 +29,54 @@ const SsaoType = {
     COMBINE: 'combine'      // SSAOTYPE_COMBINE
 };
 
-/** @enum {number} */
+/** @enum {string} */
 const RenderFormat = {
-    RGBA8: 7,       // PIXELFORMAT_RGBA8
-    RG11B10: 18,    // PIXELFORMAT_111110F
-    RGBA16: 12,     // PIXELFORMAT_RGBA16F
-    RGBA32: 14      // PIXELFORMAT_RGBA32F
+    RGBA8: 'rgba8',
+    RG11B10: 'rg11b10',
+    RGBA16: 'rgba16',
+    RGBA32: 'rgba32'
+};
+
+const toneMappingMap = new Map([
+    [ToneMapping.LINEAR, TONEMAP_LINEAR],
+    [ToneMapping.FILMIC, TONEMAP_FILMIC],
+    [ToneMapping.HEJL, TONEMAP_HEJL],
+    [ToneMapping.ACES, TONEMAP_ACES],
+    [ToneMapping.ACES2, TONEMAP_ACES2],
+    [ToneMapping.NEUTRAL, TONEMAP_NEUTRAL],
+    [ToneMapping.AGX, TONEMAP_AGX],
+    [ToneMapping.AGX_PUNCHY, TONEMAP_AGX_PUNCHY]
+]);
+
+const renderFormatMap = new Map([
+    [RenderFormat.RGBA8, PIXELFORMAT_RGBA8],
+    [RenderFormat.RG11B10, PIXELFORMAT_RG11B10F],
+    [RenderFormat.RGBA16, PIXELFORMAT_RGBA16F],
+    [RenderFormat.RGBA32, PIXELFORMAT_RGBA32F]
+]);
+
+/**
+ * Resolves a {@link ToneMapping} string to the engine's tone mapping constant. Numeric values
+ * are passed through unchanged for backward compatibility with attribute data that stored the
+ * engine constants directly.
+ *
+ * @param {ToneMapping|number} value - The tone mapping.
+ * @returns {number} The engine tone mapping constant.
+ */
+const resolveToneMapping = (value) => {
+    return typeof value === 'number' ? value : (toneMappingMap.get(value) ?? TONEMAP_LINEAR);
+};
+
+/**
+ * Resolves a {@link RenderFormat} string to the engine's pixel format constant. Numeric values
+ * are passed through unchanged for backward compatibility with attribute data that stored the
+ * engine constants directly.
+ *
+ * @param {RenderFormat|number} value - The render format.
+ * @returns {number} The engine pixel format constant.
+ */
+const resolveRenderFormat = (value) => {
+    return typeof value === 'number' ? value : (renderFormatMap.get(value) ?? PIXELFORMAT_RG11B10F);
 };
 
 /** @enum {string} */
@@ -39,7 +87,8 @@ const DebugType = {
     BLOOM: 'bloom',
     VIGNETTE: 'vignette',
     DOFCOC: 'dofcoc',
-    DOFBLUR: 'dofblur'
+    DOFBLUR: 'dofblur',
+    DEPTH: 'depth'
 };
 
 /**
@@ -101,6 +150,9 @@ class Rendering {
     sharpness = 0.0;
 
     /**
+     * The debug view displayed in place of the output of the camera. The scripts of other effects,
+     * such as the lens flare, offer their own debug views, and the last one selected is displayed.
+     *
      * @attribute
      * @type {DebugType}
      */
@@ -122,6 +174,14 @@ class Ssao {
      * @visibleif {type !== 'none'}
      */
     blurEnabled = true;
+
+    /**
+     * Whether the sampling is randomized. Useful instead of the blur when TAA is enabled, which
+     * resolves the noise over time and keeps more of the detail.
+     *
+     * @visibleif {type !== 'none'}
+     */
+    randomize = false;
 
     /**
      * @range [0, 1]
@@ -195,6 +255,26 @@ class Bloom {
      * @step 0
      */
     blurLevel = 16;
+
+    /**
+     * Brightness below which the scene does not contribute to bloom, in scene-referred
+     * (pre-exposure) units. 0 blooms the whole scene.
+     *
+     * @attribute
+     * @visibleif {enabled}
+     * @range [0, 100]
+     * @precision 2
+     * @step 0.01
+     */
+    threshold = 0;
+
+    /**
+     * Whether the bloom is generated from the full resolution scene instead of a half resolution
+     * copy, for a sharper and more stable glow, at a higher performance cost.
+     *
+     * @visibleif {enabled}
+     */
+    highQuality = false;
 }
 
 /**
@@ -233,6 +313,33 @@ class Grading {
      * @visibleif {enabled}
      */
     tint = new Color(1, 1, 1, 1);
+
+    /**
+     * The channel mixer weights of the red output channel: how much of the red, green and blue
+     * input channels it is made of, -2 to 2 range per component.
+     *
+     * @attribute
+     * @visibleif {enabled}
+     */
+    mixerRed = new Vec3(1, 0, 0);
+
+    /**
+     * The channel mixer weights of the green output channel: how much of the red, green and blue
+     * input channels it is made of, -2 to 2 range per component.
+     *
+     * @attribute
+     * @visibleif {enabled}
+     */
+    mixerGreen = new Vec3(0, 1, 0);
+
+    /**
+     * The channel mixer weights of the blue output channel: how much of the red, green and blue
+     * input channels it is made of, -2 to 2 range per component.
+     *
+     * @attribute
+     * @visibleif {enabled}
+     */
+    mixerBlue = new Vec3(0, 0, 1);
 }
 
 /**
@@ -409,6 +516,15 @@ class Taa {
      * @step 0.1
      */
     jitter = 1;
+
+    /**
+     * Whether TAA accumulates the frames rendered at a lower resolution, see
+     * rendering.renderTargetScale, at the full resolution, recovering detail the lower resolution
+     * loses.
+     *
+     * @visibleif {enabled}
+     */
+    upscale = false;
 }
 
 /**
@@ -474,14 +590,53 @@ class VolumetricFog {
     enabled = false;
 
     /**
-     * The entity with the directional light providing the scattered light. The volumetric fog
-     * is only rendered when a light is specified.
+     * The entity with the directional light providing the scattered light. Leave it unset to light
+     * the fog by the local lights and the ambient term alone.
      *
      * @attribute
      * @visibleif {enabled}
      * @type {Entity}
      */
     light = null;
+
+    /**
+     * Whether the omni lights scatter light in the fog. Requires clustered lighting, which is
+     * enabled by default. An omni light fills its whole range, so it typically covers much more of
+     * the screen than a spot light and costs more.
+     *
+     * @visibleif {enabled}
+     */
+    localOmniLights = false;
+
+    /**
+     * Whether the spot lights scatter light in the fog, forming visible beams. Requires clustered
+     * lighting, which is enabled by default.
+     *
+     * @visibleif {enabled}
+     */
+    localSpotLights = false;
+
+    /**
+     * The intensity of the light scattering of the omni and the spot lights. A narrow beam crosses
+     * only a short part of each view ray, and so typically needs a much larger value than the
+     * directional light's intensity below.
+     *
+     * @visibleif {enabled && (localOmniLights || localSpotLights)}
+     * @range [0, 100]
+     * @precision 2
+     * @step 0.1
+     */
+    localIntensity = 1;
+
+    /**
+     * The number of raymarching steps taken inside the volume of each omni and spot light.
+     *
+     * @visibleif {enabled && (localOmniLights || localSpotLights)}
+     * @range [2, 64]
+     * @precision 0
+     * @step 1
+     */
+    localSteps = 12;
 
     /**
      * @attribute
@@ -511,6 +666,19 @@ class VolumetricFog {
      * @step 0.001
      */
     heightFalloff = 0.05;
+
+    /**
+     * How quickly the fog absorbs the light passing through it, without affecting how much light it
+     * scatters. A value of 1 is physically consistent, where distant fog and light shafts fade out
+     * exponentially with the density. Lower it to keep them visible further away while the fog
+     * itself stays as bright.
+     *
+     * @visibleif {enabled}
+     * @range [0, 2]
+     * @precision 2
+     * @step 0.05
+     */
+    extinction = 1;
 
     /**
      * @visibleif {enabled}
@@ -573,15 +741,21 @@ class VolumetricFog {
  * of field and volumetric fog.
  *
  * Attach the script to an entity with a camera component and adjust the attribute groups to
- * configure the post-processing stack.
+ * configure the post-processing stack. Most groups are gated by their own `enabled` flag, which
+ * defaults to false. Three are not: `rendering` is always applied, `ssao` is gated by its `type`
+ * (`SsaoType.NONE` by default) and `colorLUT` by its `texture` (null by default) — setting
+ * `enabled` on those two does nothing.
+ *
+ * Set the fields on the groups after creating the script. Do not pass a group through the
+ * `properties` argument of {@link ScriptComponent#create}: that assignment is shallow, so it
+ * replaces the whole group object and drops its `enabled` flag, leaving the effect switched off.
  *
  * @example
  * cameraEntity.addComponent('script');
- * cameraEntity.script.create(CameraFrame, {
- *     properties: {
- *         bloom: { intensity: 0.02 }
- *     }
- * });
+ * const cameraFrame = cameraEntity.script.create(CameraFrame);
+ * cameraFrame.rendering.toneMapping = 'aces';
+ * cameraFrame.bloom.enabled = true;
+ * cameraFrame.bloom.intensity = 0.02;
  * @category Post-Processing
  */
 class CameraFrame extends Script {
@@ -653,7 +827,23 @@ class CameraFrame extends Script {
      */
     volumetricFog = new VolumetricFog();
 
+    /**
+     * The engine {@link EngineCameraFrame | CameraFrame} this script drives. Created in
+     * `initialize`, so it is undefined until the script is first enabled. This is the handle other
+     * scripts on the entity use to register their own effects with the frame - look the script up by
+     * type, `entity.script.get(CameraFrame)`, and call `addEffect` on this.
+     *
+     * @type {EngineCameraFrame}
+     */
     engineCameraFrame;
+
+    /**
+     * The debug setting last applied to the camera frame, which starts without a debug view.
+     *
+     * @type {DebugType}
+     * @private
+     */
+    _debug = DebugType.NONE;
 
     initialize() {
 
@@ -683,21 +873,23 @@ class CameraFrame extends Script {
 
         const dstRendering = cf.rendering;
         dstRendering.renderFormats.length = 0;
-        dstRendering.renderFormats.push(rendering.renderFormat);
-        dstRendering.renderFormats.push(rendering.renderFormatFallback0);
-        dstRendering.renderFormats.push(rendering.renderFormatFallback1);
+        dstRendering.renderFormats.push(resolveRenderFormat(rendering.renderFormat));
+        dstRendering.renderFormats.push(resolveRenderFormat(rendering.renderFormatFallback0));
+        dstRendering.renderFormats.push(resolveRenderFormat(rendering.renderFormatFallback1));
         dstRendering.stencil = rendering.stencil;
         dstRendering.renderTargetScale = rendering.renderTargetScale;
         dstRendering.samples = rendering.samples;
         dstRendering.sceneColorMap = rendering.sceneColorMap;
         dstRendering.sceneDepthMap = rendering.sceneDepthMap;
-        dstRendering.toneMapping = rendering.toneMapping;
+        dstRendering.toneMapping = resolveToneMapping(rendering.toneMapping);
         dstRendering.sharpness = rendering.sharpness;
 
         // ssao
         const dstSsao = cf.ssao;
         dstSsao.type = ssao.type;
         if (ssao.type !== SsaoType.NONE) {
+            dstSsao.blurEnabled = ssao.blurEnabled;
+            dstSsao.randomize = ssao.randomize;
             dstSsao.intensity = ssao.intensity;
             dstSsao.radius = ssao.radius;
             dstSsao.samples = ssao.samples;
@@ -711,6 +903,8 @@ class CameraFrame extends Script {
         dstBloom.intensity = bloom.enabled ? bloom.intensity : 0;
         if (bloom.enabled) {
             dstBloom.blurLevel = bloom.blurLevel;
+            dstBloom.threshold = bloom.threshold;
+            dstBloom.highQuality = bloom.highQuality;
         }
 
         // grading
@@ -721,6 +915,9 @@ class CameraFrame extends Script {
             dstGrading.contrast = grading.contrast;
             dstGrading.saturation = grading.saturation;
             dstGrading.tint.copy(grading.tint);
+            dstGrading.mixerRed.copy(grading.mixerRed);
+            dstGrading.mixerGreen.copy(grading.mixerGreen);
+            dstGrading.mixerBlue.copy(grading.mixerBlue);
         }
 
         // colorLUT
@@ -754,6 +951,7 @@ class CameraFrame extends Script {
         dstTaa.enabled = taa.enabled;
         if (taa.enabled) {
             dstTaa.jitter = taa.jitter;
+            dstTaa.upscale = taa.upscale;
         }
 
         // fringing
@@ -789,10 +987,15 @@ class CameraFrame extends Script {
         dstVolumetricFog.enabled = volumetricFog.enabled;
         if (volumetricFog.enabled) {
             dstVolumetricFog.light = volumetricFog.light?.light ?? null;
+            dstVolumetricFog.localOmniLights = volumetricFog.localOmniLights;
+            dstVolumetricFog.localSpotLights = volumetricFog.localSpotLights;
+            dstVolumetricFog.localIntensity = volumetricFog.localIntensity;
+            dstVolumetricFog.localSteps = volumetricFog.localSteps;
             dstVolumetricFog.tint.copy(volumetricFog.tint);
             dstVolumetricFog.density = volumetricFog.density;
             dstVolumetricFog.heightBase = volumetricFog.heightBase;
             dstVolumetricFog.heightFalloff = volumetricFog.heightFalloff;
+            dstVolumetricFog.extinction = volumetricFog.extinction;
             dstVolumetricFog.anisotropy = volumetricFog.anisotropy;
             dstVolumetricFog.intensity = volumetricFog.intensity;
             dstVolumetricFog.ambientColor.copy(volumetricFog.ambientColor);
@@ -802,11 +1005,15 @@ class CameraFrame extends Script {
             dstVolumetricFog.scale = volumetricFog.scale;
         }
 
-        // debugging
-        cf.debug = rendering.debug;
+        // debugging - applied only when it changes, as the scripts of effects with debug views
+        // select them the same way, and the last change of either is displayed
+        if (rendering.debug !== this._debug) {
+            this._debug = rendering.debug;
+            cf.debug = rendering.debug === DebugType.NONE ? null : rendering.debug;
+        }
 
         cf.update();
     }
 }
 
-export { CameraFrame, Rendering, Ssao, Bloom, Grading, ColorLUT, Vignette, Fringing, ColorEnhance, Taa, Dof };
+export { CameraFrame, Rendering, Ssao, Bloom, Grading, ColorLUT, Vignette, Fringing, ColorEnhance, Taa, Dof, VolumetricFog };

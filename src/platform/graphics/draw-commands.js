@@ -73,11 +73,36 @@ class DrawCommands {
     slotIndex = 0;
 
     /**
-     * Total number of primitives across all sub-draws (pre-calculated).
+     * The last {@link GraphicsDevice#drawCommandsVersion} at which these commands are still valid.
+     * Indirect commands are frame-scoped, as their slots are recycled each frame, so
+     * {@link MeshInstance#setIndirect} stamps this with the current version on every call.
+     * Multi-draw commands persist across frames and keep the default, which they can only do
+     * because {@link multiDraw} keeps the two kinds from sharing an instance.
      *
      * @ignore
      */
-    primitiveCount = 0;
+    validUntilVersion = Number.MAX_SAFE_INTEGER;
+
+    /**
+     * Whether these are multi-draw commands ({@link MeshInstance#setMultiDraw}) rather than
+     * indirect ones ({@link MeshInstance#setIndirect}). The two are not interchangeable - they
+     * draw from different backing storage - so a mesh instance releases a cached set of the wrong
+     * kind instead of reusing it.
+     *
+     * @ignore
+     */
+    multiDraw = false;
+
+    // #if _DEBUG
+    /** @private */
+    _primitiveCount = 0;
+
+    /** @private */
+    _primitiveType = -1;
+
+    /** @private */
+    _primitiveInstanced = false;
+    // #endif
 
     /**
      * @param {import('./graphics-device.js').GraphicsDevice} device - The graphics device.
@@ -105,16 +130,27 @@ class DrawCommands {
     allocate(maxCount) {
         this._maxCount = maxCount;
         this.impl.allocate?.(maxCount);
+        // #if _DEBUG
+        this._primitiveType = -1;
+        // #endif
     }
 
     /**
      * Writes one draw command into the allocated storage.
      *
+     * The `baseVertex` and `firstInstance` arguments are used on WebGPU only, and ignored on WebGL2.
+     * On WebGPU, `baseVertex` applies to a mesh with an index buffer only, and is ignored for a
+     * mesh without one. A non-zero `firstInstance` requires
+     * {@link GraphicsDevice#supportsIndirectFirstInstance}, otherwise the GPU skips the draw. The
+     * shader reads `firstInstance` as part of the instance index (`pcInstanceIndex` in WGSL), which
+     * makes it suitable for passing a per-draw value, such as an offset into instance data.
+     *
      * @param {number} i - Draw index to update.
      * @param {number} indexOrVertexCount - Number of indices or vertices to draw.
      * @param {number} instanceCount - Number of instances to draw (use 1 if not instanced).
      * @param {number} firstIndexOrVertex - Starting index (in indices, not bytes) or starting vertex.
-     * @param {number} [baseVertex] - Signed base vertex (WebGPU only). Defaults to 0.
+     * @param {number} [baseVertex] - Signed base vertex, added to each index (WebGPU only, indexed
+     * meshes only). Defaults to 0.
      * @param {number} [firstInstance] - First instance (WebGPU only). Defaults to 0.
      */
     add(i, indexOrVertexCount, instanceCount, firstIndexOrVertex, baseVertex = 0, firstInstance = 0) {
@@ -129,8 +165,31 @@ class DrawCommands {
      */
     update(count) {
         this._count = count;
-        this.primitiveCount = this.impl.update?.(count) ?? 0;
+        this.impl.update?.(count);
+        // #if _DEBUG
+        this._primitiveType = -1;
+        // #endif
     }
+
+    // #if _DEBUG
+    /**
+     * Count primitives using the topology at submission time, which is not known when commands
+     * are populated. Cache the result across passes and frames until update is called again.
+     *
+     * @param {number} type - Primitive topology.
+     * @param {boolean} [instanced] - Whether to apply per-command instance counts. Defaults to true.
+     * @returns {number} Primitive count, or zero for GPU-authored indirect commands.
+     * @ignore
+     */
+    getPrimitiveCount(type, instanced = true) {
+        if (this._primitiveType !== type || this._primitiveInstanced !== instanced) {
+            this._primitiveCount = this.impl.getPrimitiveCount?.(this._count, type, instanced) ?? 0;
+            this._primitiveType = type;
+            this._primitiveInstanced = instanced;
+        }
+        return this._primitiveCount;
+    }
+    // #endif
 }
 
 export { DrawCommands };

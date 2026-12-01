@@ -14,7 +14,7 @@ import {
     INDEXFORMAT_UINT8, INDEXFORMAT_UINT16, INDEXFORMAT_UINT32,
     SEMANTIC_POSITION, SEMANTIC_NORMAL, SEMANTIC_TANGENT, SEMANTIC_COLOR, SEMANTIC_BLENDINDICES, SEMANTIC_BLENDWEIGHT,
     SEMANTIC_TEXCOORD0, SEMANTIC_TEXCOORD1, SEMANTIC_TEXCOORD2, SEMANTIC_TEXCOORD3, SEMANTIC_TEXCOORD4, SEMANTIC_TEXCOORD5, SEMANTIC_TEXCOORD6, SEMANTIC_TEXCOORD7,
-    TYPE_FLOAT32
+    TYPE_FLOAT32, TYPE_UINT8, TYPE_UINT16
 } from '../../platform/graphics/constants.js';
 import { IndexBuffer } from '../../platform/graphics/index-buffer.js';
 import { Texture } from '../../platform/graphics/texture.js';
@@ -46,13 +46,21 @@ import { ABSOLUTE_URL } from '../asset/constants.js';
 
 import { createInstancing } from './glb/extensions/ext-mesh-gpu-instancing.js';
 import { createDracoMesh } from './glb/extensions/khr-draco-mesh-compression.js';
-import { createGSplats, hasGSplatExtension } from './glb/extensions/khr-gaussian-splatting.js';
 import { createLights } from './glb/extensions/khr-lights-punctual.js';
 import { createVariants, registerMeshVariants } from './glb/extensions/khr-materials-variants.js';
+import {
+    decodeMeshoptBufferView, getMeshoptCompression, skipMeshoptFallbackBuffer
+} from './glb/extensions/meshopt-compression.js';
 import { getTextureSource } from './glb/extensions/texture-source.js';
 import { glbMaterialExtensions } from './glb/extensions/index.js';
 import { extractTextureTransform } from './glb/extensions/khr-texture-transform.js';
-import { GltfAccessor, getPrimitiveType, gltfToEngineSemanticMap } from './glb/gltf-accessor.js';
+import { GltfAccessor, getPrimitiveType, isTriangleMode, gltfToEngineSemanticMap } from './glb/gltf-accessor.js';
+
+/**
+ * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
+ * @import { Material } from '../../scene/materials/material.js'
+ * @import { GlbResourceExtension } from './glb-resource-extension.js'
+ */
 
 // resources loaded from GLB file that the parser returns
 class GlbResources {
@@ -285,23 +293,58 @@ const createVertexBufferInternal = (device, sourceDesc) => {
         // copy data and interleave
         for (i = 0; i < vertexBuffer.format.elements.length; ++i) {
             target = vertexBuffer.format.elements[i];
-            targetStride = target.stride / 4;
-
             source = sourceDesc[target.name];
-            sourceStride = source.stride / 4;
-            // ensure we don't go beyond the end of the arraybuffer when dealing with
-            // interlaced vertex formats
-            sourceArray = new Uint32Array(source.buffer, source.offset, (source.count - 1) * sourceStride + (source.size + 3) / 4);
 
-            let src = 0;
-            let dst = target.offset / 4;
-            const kend = Math.floor((source.size + 3) / 4);
-            for (j = 0; j < numVertices; ++j) {
-                for (k = 0; k < kend; ++k) {
-                    targetArray[dst + k] = sourceArray[src + k];
+            if ((source.stride % 4) === 0 && (source.offset % 4) === 0) {
+                targetStride = target.stride / 4;
+                sourceStride = source.stride / 4;
+                // ensure we don't go beyond the end of the arraybuffer when dealing with
+                // interlaced vertex formats
+                sourceArray = new Uint32Array(source.buffer, source.offset, (source.count - 1) * sourceStride + (source.size + 3) / 4);
+
+                let src = 0;
+                let dst = target.offset / 4;
+                const kend = Math.floor((source.size + 3) / 4);
+                for (j = 0; j < numVertices; ++j) {
+                    for (k = 0; k < kend; ++k) {
+                        targetArray[dst + k] = sourceArray[src + k];
+                    }
+                    src += sourceStride;
+                    dst += targetStride;
                 }
-                src += sourceStride;
-                dst += targetStride;
+            } else {
+                // the glTF spec requires vertex attributes to be 4-byte aligned, but some exporters
+                // write tightly packed data such as a uint8 VEC3 color with a stride of 3 bytes, which
+                // cannot be copied in 32-bit words, so copy it byte by byte instead
+                const sourceBytes = new Uint8Array(source.buffer, source.offset, (source.count - 1) * source.stride + source.size);
+                const targetBytes = new Uint8Array(vertexData);
+
+                let src = 0;
+                let dst = target.offset;
+                for (j = 0; j < numVertices; ++j) {
+                    for (k = 0; k < source.size; ++k) {
+                        targetBytes[dst + k] = sourceBytes[src + k];
+                    }
+                    src += source.stride;
+                    dst += target.stride;
+                }
+            }
+
+            // an RGB color widened to RGBA for WebGPU gets an opaque alpha, matching WebGL where a
+            // missing alpha component reads as 1
+            if (target.name === SEMANTIC_COLOR && source.components === 3 && target.numComponents === 4 && target.normalize) {
+                const alpha = target.dataType === TYPE_UINT8 ? 0xff : (target.dataType === TYPE_UINT16 ? 0xffff : 0);
+                if (alpha) {
+                    const TypedArray = typedArrayTypes[target.dataType];
+                    const bytesPerComponent = typedArrayTypesByteSize[target.dataType];
+                    const targetComponents = new TypedArray(vertexData);
+                    const elementStride = target.stride / bytesPerComponent;
+                    let dst = target.offset / bytesPerComponent + 3;
+                    for (j = 0; j < numVertices; ++j) {
+                        targetComponents[dst] = alpha;
+                        dst += elementStride;
+                    }
+                }
             }
         }
     }
@@ -410,19 +453,20 @@ const createSkin = (device, gltfSkin, accessors, bufferViews, nodes, glbSkins) =
     return skin;
 };
 
-const createMesh = (device, gltfMesh, accessors, bufferViews, vertexBufferDict, meshVariants, meshDefaultMaterials, assetOptions, promises) => {
+const createMesh = (device, gltfMesh, accessors, bufferViews, vertexBufferDict, meshVariants, meshDefaultMaterials, flatShadedMeshes, assetOptions, resourceExtensions, promises) => {
     const meshes = [];
+    const extensions = /** @type {GlbResourceExtension[]} */ (resourceExtensions);
 
     gltfMesh.primitives.forEach((primitive) => {
 
-        if (hasGSplatExtension(primitive)) {
-            // gaussian splat primitives are handled by createGSplats instead
+        if (extensions.some(extension => extension.handlesPrimitive(primitive))) {
+            // the registered extension creates its own resource instead of a mesh
             return;
         }
 
         if (primitive.extensions?.KHR_draco_mesh_compression) {
             // handle draco compressed mesh
-            meshes.push(createDracoMesh(device, primitive, accessors, bufferViews, meshVariants, meshDefaultMaterials, promises));
+            meshes.push(createDracoMesh(device, primitive, accessors, bufferViews, meshVariants, meshDefaultMaterials, flatShadedMeshes, promises));
         } else {
             // handle uncompressed mesh
             let indices = primitive.hasOwnProperty('indices') ? GltfAccessor.getData(accessors[primitive.indices], bufferViews, true) : null;
@@ -464,6 +508,13 @@ const createMesh = (device, gltfMesh, accessors, bufferViews, vertexBufferDict, 
             registerMeshVariants(primitive, mesh.id, meshVariants);
 
             meshDefaultMaterials[mesh.id] = primitive.material;
+
+            // the spec requires flat shading when the mesh does not supply normals - we still
+            // generate smooth normals for the vertex buffer, so that the user can turn the flat
+            // shading off and get the previous behavior back
+            if (!primitive.attributes.hasOwnProperty('NORMAL') && isTriangleMode(primitiveType)) {
+                flatShadedMeshes.add(mesh.id);
+            }
 
             let accessor = accessors[primitive.attributes.POSITION];
             mesh.aabb = GltfAccessor.getBoundingBox(accessor);
@@ -942,7 +993,7 @@ const createNode = (gltfNode, nodeIndex, nodeInstancingMap) => {
 };
 
 // creates a camera component on the supplied node, and returns it
-const createCamera = (gltfCamera, node) => {
+const createCamera = (gltfCamera, node, app) => {
     const isOrthographic = gltfCamera.type === 'orthographic';
     const gltfProperties = isOrthographic ? gltfCamera.orthographic : gltfCamera.perspective;
 
@@ -974,7 +1025,7 @@ const createCamera = (gltfCamera, node) => {
         }
     }
 
-    const cameraEntity = new Entity(gltfCamera.name);
+    const cameraEntity = new Entity(gltfCamera.name, app);
     cameraEntity.addComponent('camera', componentData);
     return cameraEntity;
 };
@@ -992,22 +1043,24 @@ const createSkins = (device, gltf, nodes, bufferViews) => {
     });
 };
 
-const createMeshes = (device, gltf, bufferViews, options) => {
+const createMeshes = (device, gltf, bufferViews, options, resourceExtensions) => {
     // dictionary of vertex buffers to avoid duplicates
     const vertexBufferDict = {};
     const meshVariants = {};
     const meshDefaultMaterials = {};
+    const flatShadedMeshes = new Set();
     const promises = [];
 
     const valid = (!options.skipMeshes && gltf?.meshes?.length && gltf?.accessors?.length && gltf?.bufferViews?.length);
     const meshes = valid ? gltf.meshes.map((gltfMesh) => {
-        return createMesh(device, gltfMesh, gltf.accessors, bufferViews, vertexBufferDict, meshVariants, meshDefaultMaterials, options, promises);
+        return createMesh(device, gltfMesh, gltf.accessors, bufferViews, vertexBufferDict, meshVariants, meshDefaultMaterials, flatShadedMeshes, options, resourceExtensions, promises);
     }) : [];
 
     return {
         meshes,
         meshVariants,
         meshDefaultMaterials,
+        flatShadedMeshes,
         promises
     };
 };
@@ -1030,6 +1083,55 @@ const createMaterials = (gltf, textures, options) => {
             postprocess(gltfMaterial, material);
         }
         return material;
+    });
+};
+
+/**
+ * The glTF spec requires flat shading for primitives which do not supply normals. Materials are
+ * shared between primitives, and only some of those might be missing normals, so a flat shaded clone
+ * of the material is created and used by those primitives only. New materials are appended to the
+ * supplied array.
+ *
+ * Note that smooth normals are still generated for the vertex buffer, and so setting
+ * {@link Material#flatShading} back to false restores the shading used by previous engine versions.
+ *
+ * @param {Set<number>} flatShadedMeshes - Ids of the meshes which need flat shading.
+ * @param {object} meshDefaultMaterials - Map of mesh id to material index.
+ * @param {object} meshVariants - Map of mesh id to variant index to material index.
+ * @param {Material[]} materials - The materials of the container, appended to.
+ */
+const applyFlatShading = (flatShadedMeshes, meshDefaultMaterials, meshVariants, materials) => {
+
+    // maps the source material index (undefined for the default material) to the index of its
+    // flat shaded clone, so that primitives sharing a material also share the clone
+    const clones = new Map();
+
+    const flatShadedIndex = (index) => {
+        if (!clones.has(index)) {
+            // a primitive without a material of its own is rendered with the glTF default material,
+            // which is shared by the container - build a matching one instead of modifying it, see
+            // GlbParser.createDefaultMaterial
+            const material = index === undefined ?
+                createMaterial({ name: 'defaultGlbMaterial' }, []) :
+                materials[index].clone();
+            material.name = `${material.name}-flatShaded`;
+            material.flatShading = true;
+            material.update();
+            clones.set(index, materials.push(material) - 1);
+        }
+        return clones.get(index);
+    };
+
+    flatShadedMeshes.forEach((meshId) => {
+        meshDefaultMaterials[meshId] = flatShadedIndex(meshDefaultMaterials[meshId]);
+
+        // material variants of the primitive need the same treatment
+        const variants = meshVariants[meshId];
+        if (variants) {
+            for (const variant in variants) {
+                variants[variant] = flatShadedIndex(variants[variant]);
+            }
+        }
     });
 };
 
@@ -1123,14 +1225,14 @@ const createScenes = (gltf, nodes) => {
     return scenes;
 };
 
-const createCameras = (gltf, nodes, options) => {
+const createCameras = (gltf, nodes, options, app) => {
 
     let cameras = null;
 
     if (gltf.hasOwnProperty('nodes') && gltf.hasOwnProperty('cameras') && gltf.cameras.length > 0) {
 
         const preprocess = options?.camera?.preprocess;
-        const process = options?.camera?.process ?? createCamera;
+        const process = options?.camera?.process;
         const postprocess = options?.camera?.postprocess;
 
         gltf.nodes.forEach((gltfNode, nodeIndex) => {
@@ -1140,7 +1242,9 @@ const createCameras = (gltf, nodes, options) => {
                     if (preprocess) {
                         preprocess(gltfCamera);
                     }
-                    const camera = process(gltfCamera, nodes[nodeIndex]);
+                    const camera = process ?
+                        process(gltfCamera, nodes[nodeIndex]) :
+                        createCamera(gltfCamera, nodes[nodeIndex], app);
                     if (postprocess) {
                         postprocess(gltfCamera, camera);
                     }
@@ -1171,7 +1275,7 @@ const linkSkins = (gltf, renders, skins) => {
 };
 
 // create engine resources from the downloaded GLB data
-const createResources = async (device, gltf, bufferViews, textures, options) => {
+const createResources = async (device, gltf, bufferViews, textures, options, app, resourceExtensions) => {
     const preprocess = options?.global?.preprocess;
     const postprocess = options?.global?.postprocess;
 
@@ -1192,14 +1296,13 @@ const createResources = async (device, gltf, bufferViews, textures, options) => 
     const nodeInstancingMap = new Map();
     const nodes = createNodes(gltf, options, nodeInstancingMap);
     const scenes = createScenes(gltf, nodes);
-    const lights = createLights(gltf, nodes, options);
-    const cameras = createCameras(gltf, nodes, options);
+    const lights = createLights(gltf, nodes, options, app);
+    const cameras = createCameras(gltf, nodes, options, app);
     const variants = createVariants(gltf);
 
     // buffer data must have finished loading in order to create meshes and animations
     const bufferViewData = await Promise.all(bufferViews);
-    const { meshes, meshVariants, meshDefaultMaterials, promises } = createMeshes(device, gltf, bufferViewData, options);
-    const gsplats = options.skipMeshes ? [] : createGSplats(device, gltf, bufferViewData);
+    const { meshes, meshVariants, meshDefaultMaterials, flatShadedMeshes, promises } = createMeshes(device, gltf, bufferViewData, options, resourceExtensions);
     const animations = createAnimations(gltf, nodes, bufferViewData, options);
     createInstancing(device, gltf, nodeInstancingMap, bufferViewData);
 
@@ -1208,6 +1311,11 @@ const createResources = async (device, gltf, bufferViews, textures, options) => 
     const textureInstances = textureAssets.map(t => t.resource);
     const materials = createMaterials(gltf, textureInstances, options);
     const skins = createSkins(device, gltf, nodes, bufferViewData);
+
+    // primitives without normals are flat shaded, using clones of their materials
+    if (flatShadedMeshes.size > 0) {
+        applyFlatShading(flatShadedMeshes, meshDefaultMaterials, meshVariants, materials);
+    }
 
     // create renders to wrap meshes
     const renders = [];
@@ -1230,11 +1338,16 @@ const createResources = async (device, gltf, bufferViews, textures, options) => 
     result.meshVariants = meshVariants;
     result.meshDefaultMaterials = meshDefaultMaterials;
     result.renders = renders;
-    result.gsplats = gsplats;
     result.skins = skins;
     result.lights = lights;
     result.cameras = cameras;
     result.nodeInstancingMap = nodeInstancingMap;
+
+    /** @type {GlbResourceExtension[]} */ (resourceExtensions).forEach((extension) => {
+        Debug.assert(!(extension.resourceName in result) || result[extension.resourceName] === undefined,
+            `GLB resource extension '${extension.name}' would overwrite '${extension.resourceName}'`);
+        result[extension.resourceName] = options.skipMeshes ? [] : extension.createResources(device, gltf, bufferViewData);
+    });
 
     if (postprocess) {
         postprocess(gltf, result);
@@ -1246,7 +1359,8 @@ const createResources = async (device, gltf, bufferViews, textures, options) => 
     return result;
 };
 
-const applySampler = (texture, gltfSampler) => {
+// resolve a glTF sampler to texture sampling state, using the glTF defaults for omitted values
+const getSamplerState = (gltfSampler) => {
     const getFilter = (filter, defaultValue) => {
         switch (filter) {
             case 9728: return FILTER_NEAREST;
@@ -1268,12 +1382,20 @@ const applySampler = (texture, gltfSampler) => {
         }
     };
 
+    return {
+        minFilter: getFilter(gltfSampler?.minFilter, FILTER_LINEAR_MIPMAP_LINEAR),
+        magFilter: getFilter(gltfSampler?.magFilter, FILTER_LINEAR),
+        addressU: getWrap(gltfSampler?.wrapS, ADDRESS_REPEAT),
+        addressV: getWrap(gltfSampler?.wrapT, ADDRESS_REPEAT)
+    };
+};
+
+const applySampler = (texture, samplerState) => {
     if (texture) {
-        gltfSampler = gltfSampler ?? { };
-        texture.minFilter = getFilter(gltfSampler.minFilter, FILTER_LINEAR_MIPMAP_LINEAR);
-        texture.magFilter = getFilter(gltfSampler.magFilter, FILTER_LINEAR);
-        texture.addressU = getWrap(gltfSampler.wrapS, ADDRESS_REPEAT);
-        texture.addressV = getWrap(gltfSampler.wrapT, ADDRESS_REPEAT);
+        texture.minFilter = samplerState.minFilter;
+        texture.magFilter = samplerState.magFilter;
+        texture.addressU = samplerState.addressU;
+        texture.addressV = samplerState.addressV;
     }
 };
 
@@ -1444,7 +1566,11 @@ const createTextures = (gltf, images, options) => {
     const processAsync = options?.texture?.processAsync;
     const postprocess = options?.texture?.postprocess;
 
-    const seenImages = new Set();
+    // sampling state is stored on the texture, so an image used with several sampling states
+    // needs a texture (and GPU memory) for each of them. glTF textures which use the same image
+    // with the same sampling state share one texture asset instead. maps an image index to a
+    // Map of sampling state key to the promise of its texture asset.
+    const imageTextures = new Map();
 
     return gltf.textures.map((gltfTexture) => {
         if (preprocess) {
@@ -1474,14 +1600,30 @@ const createTextures = (gltf, images, options) => {
             gltfImageIndex = gltfImageIndex ??
                 getTextureSource(gltfTexture);
 
-            const cloneAsset = seenImages.has(gltfImageIndex);
-            seenImages.add(gltfImageIndex);
+            // key on the resolved state rather than the sampler index, as different samplers
+            // (or none) can resolve to the same state
+            const samplerState = getSamplerState(gltf.samplers?.[gltfTexture.sampler]);
+            const samplerKey = `${samplerState.minFilter}-${samplerState.magFilter}-${samplerState.addressU}-${samplerState.addressV}`;
 
-            return images[gltfImageIndex].then((imageAsset) => {
-                const asset = cloneAsset ? cloneTextureAsset(imageAsset) : imageAsset;
-                applySampler(asset.resource, (gltf.samplers ?? [])[gltfTexture.sampler]);
-                return asset;
-            });
+            let textures = imageTextures.get(gltfImageIndex);
+            if (!textures) {
+                textures = new Map();
+                imageTextures.set(gltfImageIndex, textures);
+            }
+
+            let texturePromise = textures.get(samplerKey);
+            if (!texturePromise) {
+                // the first sampling state of an image uses the image asset itself
+                const cloneAsset = textures.size > 0;
+                texturePromise = images[gltfImageIndex].then((imageAsset) => {
+                    const asset = cloneAsset ? cloneTextureAsset(imageAsset) : imageAsset;
+                    applySampler(asset.resource, samplerState);
+                    return asset;
+                });
+                textures.set(samplerKey, texturePromise);
+            }
+
+            return texturePromise;
         });
 
         if (postprocess) {
@@ -1531,6 +1673,9 @@ const loadBuffers = (gltf, binaryChunk, urlBase, options) => {
         promise = promise.then((arrayBuffer) => {
             if (arrayBuffer) {
                 return arrayBuffer;
+            } else if (skipMeshoptFallbackBuffer(gltfBuffer, i)) {
+                // the buffer views using it are decoded from compressed data instead
+                return null;
             } else if (gltfBuffer.hasOwnProperty('uri')) {
                 if (isDataURI(gltfBuffer.uri)) {
                     // convert base64 to raw binary data held in a string
@@ -1580,20 +1725,7 @@ const loadBuffers = (gltf, binaryChunk, urlBase, options) => {
 
 // parse the gltf chunk, returns the gltf json
 const parseGltf = (gltfChunk, callback) => {
-    const decodeBinaryUtf8 = (array) => {
-        if (typeof TextDecoder !== 'undefined') {
-            return new TextDecoder().decode(array);
-        }
-
-        let str = '';
-        for (let i = 0; i < array.length; i++) {
-            str += String.fromCharCode(array[i]);
-        }
-
-        return decodeURIComponent(escape(str));
-    };
-
-    const gltf = JSON.parse(decodeBinaryUtf8(gltfChunk));
+    const gltf = JSON.parse(new TextDecoder().decode(gltfChunk));
 
     // check gltf version
     if (gltf.asset && gltf.asset.version && parseFloat(gltf.asset.version) < 2) {
@@ -1726,8 +1858,19 @@ const createBufferViews = (gltf, buffers, options) => {
                 return buffer;
             }
 
+            const decoded = decodeMeshoptBufferView(gltfBufferView, buffers);
+            if (decoded) {
+                return decoded;
+            }
+
             // convert buffer to typed array
             return buffers[gltfBufferView.buffer].then((buffer) => {
+                if (!buffer) {
+                    const reason = getMeshoptCompression(gltfBufferView) ?
+                        'is meshopt compressed, call meshoptInitialize to load it' :
+                        `references buffer ${gltfBufferView.buffer}, which has no data`;
+                    throw new Error(`glTF buffer view ${i} ${reason}`);
+                }
                 return new Uint8Array(buffer.buffer,
                     buffer.byteOffset + (gltfBufferView.byteOffset || 0),
                     gltfBufferView.byteLength);
@@ -1757,7 +1900,7 @@ const createBufferViews = (gltf, buffers, options) => {
 
 class GlbParser {
     // parse the gltf or glb data asynchronously, loading external resources
-    static parse(filename, urlBase, data, device, registry, options, callback) {
+    static parse(filename, urlBase, data, device, registry, options, resourceExtensions, callback) {
         // parse the data
         parseChunk(filename, data, (err, chunks) => {
             if (err) {
@@ -1777,7 +1920,7 @@ class GlbParser {
                 const images = createImages(gltf, bufferViews, urlBase, registry, options);
                 const textures = createTextures(gltf, images, options);
 
-                createResources(device, gltf, bufferViews, textures, options)
+                createResources(device, gltf, bufferViews, textures, options, registry.loader._app, resourceExtensions)
                 .then(result => callback(null, result))
                 .catch(err => callback(err));
             });

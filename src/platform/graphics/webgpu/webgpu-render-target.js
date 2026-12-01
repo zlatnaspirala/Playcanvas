@@ -1,6 +1,7 @@
 import { Debug, DebugHelper } from '../../../core/debug.js';
 import { StringIds } from '../../../core/string-ids.js';
 import { getMultisampledTextureCache } from '../multi-sampled-texture-cache.js';
+import { validateClearValues } from '../render-pass.js';
 import { WebgpuDebug } from './webgpu-debug.js';
 
 /**
@@ -37,9 +38,19 @@ class ColorAttachment {
      */
     transient = false;
 
+    /**
+     * View of the resolve buffer of an explicit multisampled attachment, used to attach / detach
+     * the resolve target based on the per-pass resolve flag. The underlying texture is user-owned.
+     *
+     * @type {GPUTextureView|undefined}
+     * @private
+     */
+    resolveView;
+
     destroy(device) {
         device.deferDestroy(this.multisampledBuffer);
         this.multisampledBuffer = null;
+        this.resolveView = undefined;
     }
 }
 
@@ -315,8 +326,9 @@ class WebgpuRenderTarget {
             // allocate depth buffer if not provided
             if (!depthBuffer) {
 
-                // TODO: support rendering to 32bit depth without a stencil as well
-                this.depthAttachment = new DepthAttachment('depth24plus-stencil8');
+                // a stencil aspect only when the render target requests it, as on WebGL2 - the
+                // pipelines use the stencil only on such render targets
+                this.depthAttachment = new DepthAttachment(renderTarget.stencil ? 'depth24plus-stencil8' : 'depth32float');
 
                 /** @type {GPUTextureDescriptor} */
                 const depthTextureDesc = {
@@ -363,6 +375,18 @@ class WebgpuRenderTarget {
                 renderingView = depthTexture.createView();
                 DebugHelper.setLabel(renderingView, `${renderTarget.name}.autoDepthView`);
 
+            } else if (depthBuffer.samples > 1) {
+
+                // explicit multisampled depth attachment - the depth buffer is itself a
+                // multisampled depth-format texture, rendered into directly. The user texture is
+                // not owned by this render target.
+                this.depthAttachment = new DepthAttachment(depthBuffer.impl.format);
+                this.depthAttachment.depthTexture = depthBuffer.impl.gpuTexture;
+                this.depthAttachment.depthTextureInternal = false;
+
+                renderingView = depthBuffer.impl.gpuTexture.createView();
+                DebugHelper.setLabel(renderingView, `${renderTarget.name}.msDepthView`);
+
             } else {  // use provided depth buffer
 
                 this.depthAttachment = new DepthAttachment(depthBuffer.impl.format);
@@ -370,13 +394,15 @@ class WebgpuRenderTarget {
                 if (samples > 1) {  // create a multi-sampled depth buffer for the provided depth buffer
 
                     // single-sampled depthBuffer.impl.format can be R32F in some cases, but that cannot be used as a depth
-                    // buffer, only as a texture to resolve it to. We always use depth24plus-stencil8 for msaa depth buffers.
-                    const depthFormat = 'depth24plus-stencil8';
+                    // buffer, only as a texture to resolve it to. The msaa depth buffer has a stencil aspect only when the
+                    // provided depth buffer has one.
+                    const depthFormat = renderTarget.stencil ? 'depth24plus-stencil8' : 'depth32float';
                     this.depthAttachment.format = depthFormat;
                     this.depthAttachment.hasStencil = depthFormat === 'depth24plus-stencil8';
 
-                    // key for matching multi-sampled depth buffer
-                    const key = `${depthBuffer.id}:${width}:${height}:${samples}:${depthFormat}`;
+                    // key for matching multi-sampled depth buffer - render targets rendering to
+                    // different faces / layers of the depth buffer need their own
+                    const key = `${depthBuffer.id}:${renderTarget.getLayer(depthBuffer)}:${width}:${height}:${samples}:${depthFormat}`;
 
                     // check if we have already allocated a multi-sampled depth buffer for the depth buffer
                     const msTextures = getMultisampledTextureCache(device);
@@ -389,9 +415,9 @@ class WebgpuRenderTarget {
                             dimension: '2d',
                             sampleCount: samples,
                             format: depthFormat,
-                            usage: GPUTextureUsage.RENDER_ATTACHMENT |
-                                // if msaa and resolve targets are different formats, we need to be able to bind the msaa target as a texture for manual shader resolve
-                                (depthFormat !== depthBuffer.impl.format ? GPUTextureUsage.TEXTURE_BINDING : 0)
+                            // WebGPU has no hardware depth resolve: the msaa depth is resolved by a shader, which binds it
+                            // as a texture - into a provided R32F buffer, or by a depth grab whatever the provided format
+                            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
                         };
 
                         // allocate multi-sampled depth buffer
@@ -411,10 +437,28 @@ class WebgpuRenderTarget {
                 } else {
 
                     // use provided depth buffer
-                    const depthTexture = depthBuffer.impl.gpuTexture;
-                    this.depthAttachment.depthTexture = depthTexture;
+                    this.depthAttachment.depthTexture = depthBuffer.impl.gpuTexture;
 
-                    renderingView = depthTexture.createView();
+                    // render to mip level 0, as a render target with a depth buffer does not
+                    // support rendering to a mip level
+                    const mipLevelCount = 1;
+
+                    // single layer view - a layer of a 2d array texture, or a cubemap face, which
+                    // is a 2d array layer in order [+X, -X, +Y, -Y, +Z, -Z]
+                    if (depthBuffer.cubemap || depthBuffer.array) {
+                        renderingView = depthBuffer.impl.createView({
+                            dimension: '2d',
+                            baseArrayLayer: renderTarget.layer,
+                            arrayLayerCount: 1,
+                            mipLevelCount,
+                            baseMipLevel: 0
+                        });
+                    } else {
+                        renderingView = depthBuffer.impl.createView({
+                            mipLevelCount,
+                            baseMipLevel: 0
+                        });
+                    }
                     DebugHelper.setLabel(renderingView, `${renderTarget.name}.depthView`);
                 }
             }
@@ -452,16 +496,18 @@ class WebgpuRenderTarget {
             // render to a single mip level
             const mipLevelCount = 1;
 
-            // cubemap face view - face is a single 2d array layer in order [+X, -X, +Y, -Y, +Z, -Z]
-            if (colorBuffer.cubemap) {
+            // single layer view - a layer of a 2d array texture, or a cubemap face, which is a 2d
+            // array layer in order [+X, -X, +Y, -Y, +Z, -Z]
+            if (colorBuffer.cubemap || colorBuffer.array) {
                 colorView = colorBuffer.impl.createView({
                     dimension: '2d',
-                    baseArrayLayer: renderTarget.face,
+                    baseArrayLayer: renderTarget.layer,
                     arrayLayerCount: 1,
                     mipLevelCount,
                     baseMipLevel: mipLevel
                 });
             } else {
+                // a 2d texture, or a volume texture, whose depth slice is selected by the attachment
                 colorView = colorBuffer.impl.createView({
                     mipLevelCount,
                     baseMipLevel: mipLevel
@@ -471,6 +517,30 @@ class WebgpuRenderTarget {
 
         // multi-sampled color buffer
         if (samples > 1) {
+
+            // explicit multisampled attachment - the color buffer is itself a multisampled
+            // texture, rendered into directly; the optional per-attachment resolve buffer becomes
+            // the resolve target. The user texture is not owned by this render target.
+            if (!this.isBackbuffer && colorBuffer?.samples > 1) {
+
+                this.setColorAttachment(index, undefined, colorBuffer.impl.format);
+
+                colorAttachment.view = colorView;
+                DebugHelper.setLabel(colorAttachment.view, `${renderTarget.name}.msColorView`);
+
+                const resolveBuffer = renderTarget.getResolveBuffer(index);
+                if (resolveBuffer) {
+                    const resolveView = resolveBuffer.impl.createView({ mipLevelCount: 1, baseMipLevel: 0 });
+                    DebugHelper.setLabel(resolveView, `${renderTarget.name}.resolveView`);
+
+                    // stored on the attachment info so setupForRenderPass can honor the per-pass
+                    // resolve flag by attaching / detaching it
+                    this.colorAttachments[index].resolveView = resolveView;
+                    colorAttachment.resolveTarget = resolveView;
+                }
+
+                return colorAttachment;
+            }
 
             // Main framebuffer: MSAA texture format must match the attachment view format used for
             // resolve; WebgpuGraphicsDevice#frameStart sets that on this impl via setColorAttachment
@@ -517,6 +587,11 @@ class WebgpuRenderTarget {
         } else {
 
             colorAttachment.view = colorView;
+
+            // a volume texture renders to a depth slice of its 3d view
+            if (colorBuffer?.volume) {
+                colorAttachment.depthSlice = renderTarget.slice;
+            }
         }
 
         return colorAttachment;
@@ -532,6 +607,10 @@ class WebgpuRenderTarget {
 
         Debug.assert(this.renderPassDescriptor);
 
+        // integer formats require the clear value components to be integers representable in the
+        // format, otherwise WebGPU generates a validation error
+        Debug.call(() => validateClearValues(renderPass));
+
         const count = this.renderPassDescriptor.colorAttachments?.length ?? 0;
         for (let i = 0; i < count; ++i) {
             const colorAttachment = this.renderPassDescriptor.colorAttachments[i];
@@ -540,6 +619,19 @@ class WebgpuRenderTarget {
             colorAttachment.clearValue = srgb ? colorOps.clearValueLinear : colorOps.clearValue;
             colorAttachment.loadOp = colorOps.clear ? 'clear' : 'load';
             colorAttachment.storeOp = colorOps.store ? 'store' : 'discard';
+
+            // explicit multisampled attachment with a resolve buffer - honor the per-pass resolve
+            // flag by attaching / detaching the resolve target
+            if (this.colorAttachments[i]?.resolveView) {
+                colorAttachment.resolveTarget = colorOps.resolve ? this.colorAttachments[i].resolveView : undefined;
+            }
+
+            // a multisampled attachment that is neither stored nor resolved produces no observable
+            // output - rendering into the void. This cannot happen with default ops, only when
+            // they are overridden.
+            if (!this.isBackbuffer && renderTarget.samples > 1 && colorAttachment.storeOp === 'discard' && !colorAttachment.resolveTarget) {
+                Debug.warnOnce(`Render target '${renderTarget.name}': multisampled color attachment ${i} is neither stored nor resolved, the rendered output is discarded.`);
+            }
 
             // a transient (memoryless) attachment must be cleared on load and discarded on store.
             // The frame-graph store-on-no-clear optimization can flip these post-authoring (e.g. a
@@ -555,7 +647,10 @@ class WebgpuRenderTarget {
 
         const depthAttachment = this.renderPassDescriptor.depthStencilAttachment;
         if (depthAttachment) {
-            depthAttachment.depthClearValue = renderPass.depthStencilOps.clearDepthValue;
+            // the clear value keeps the standard convention, and is reversed for a pass rendering
+            // into a reversed depth buffer, see RenderPass#reverseZ
+            const clearDepthValue = renderPass.depthStencilOps.clearDepthValue;
+            depthAttachment.depthClearValue = renderPass.reverseZ ? 1 - clearDepthValue : clearDepthValue;
             depthAttachment.depthLoadOp = renderPass.depthStencilOps.clearDepth ? 'clear' : 'load';
             depthAttachment.depthStoreOp = renderPass.depthStencilOps.storeDepth ? 'store' : 'discard';
             depthAttachment.depthReadOnly = false;

@@ -3,6 +3,12 @@ export default /* wgsl */`
 // by Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt
 // code: https://github.com/selfshadow/ltc_code/
 
+// LUT tables, set by AreaLightLuts
+var areaLightsLutTex1: texture_2d<f32>;
+var areaLightsLutTex1Sampler: sampler;
+var areaLightsLutTex2: texture_2d<f32>;
+var areaLightsLutTex2Sampler: sampler;
+
 fn LTC_Uv(N: vec3f, V: vec3f, roughness: f32) -> vec2f {
     const LUT_SIZE: f32 = 64.0;
     const LUT_SCALE: f32 = (LUT_SIZE - 1.0) / LUT_SIZE;
@@ -122,13 +128,13 @@ fn getLTCLightSpecFres(uv: vec2f, specularity: vec3f) -> vec3f {
     return specularity * t2.x + ( vec3f( 1.0 ) - specularity) * t2.y;
 }
 
-fn calcLTCLightValues(gloss: f32, worldNormal: vec3f, viewDir: vec3f, specularity: vec3f, clearcoatGloss: f32, clearcoatWorldNormal: vec3f, clearcoatSpecularity: f32) {
+fn calcLTCLightValues(gloss: f32, worldNormal: vec3f, viewDir: vec3f, specularity: vec3f, clearcoatGloss: f32, clearcoatWorldNormal: vec3f, clearcoatReflectance: f32) {
     dLTCUV = getLTCLightUV(gloss, worldNormal, viewDir);
     dLTCSpecFres = getLTCLightSpecFres(dLTCUV, specularity);
 
     #ifdef LIT_CLEARCOAT
         ccLTCUV = getLTCLightUV(clearcoatGloss, clearcoatWorldNormal, viewDir);
-        ccLTCSpecFres = getLTCLightSpecFres(ccLTCUV, vec3f(clearcoatSpecularity));
+        ccLTCSpecFres = getLTCLightSpecFres(ccLTCUV, vec3f(clearcoatReflectance));
     #endif
 }
 
@@ -331,7 +337,7 @@ fn LTC_EvaluateDisk(N: vec3f, V: vec3f, P: vec3f, Minv: mat3x3f, points: Coords)
     return formFactor * scale;
 }
 
-// LTC_EvaluateDisk in some rare cases genereates NaN values in a or b, just before 'float c0 = a * b;'
+// LTC_EvaluateDisk in some rare cases generates NaN values in a or b, just before 'float c0 = a * b;'
 // Get rid of those Nan values before they propagate further, as in case of bloom / DOF blurs they
 // propagate to large areas. I didn't find the actual reason where those come from, so that is still TODO.
 // Note that only disk/sphere lights are causing it, so only handle those.
@@ -342,12 +348,12 @@ fn FixNan(value: f32) -> f32 {
 
 fn getRectLightDiffuse(worldNormal: vec3f, viewDir: vec3f, lightDir: vec3f, lightDirNorm: vec3f) -> f32 {
     let identityMat = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
-    return LTC_EvaluateRect( worldNormal, viewDir, vPositionW, identityMat, dLTCCoords );
+    return LTC_EvaluateRect( worldNormal, viewDir, litArgs_worldPosition, identityMat, dLTCCoords );
 }
 
 fn getDiskLightDiffuse(worldNormal: vec3f, viewDir: vec3f, lightDir: vec3f, lightDirNorm: vec3f) -> f32 {
     let identityMat = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
-    return FixNan(LTC_EvaluateDisk( worldNormal, viewDir, vPositionW, identityMat, dLTCCoords ));
+    return FixNan(LTC_EvaluateDisk( worldNormal, viewDir, litArgs_worldPosition, identityMat, dLTCCoords ));
 }
 
 fn getSphereLightDiffuse(worldNormal: vec3f, viewDir: vec3f, lightDir: vec3f, lightDirNorm: vec3f) -> f32 {
@@ -368,7 +374,7 @@ fn getLTCLightInvMat(uv: vec2f) -> mat3x3f {
 
 fn calcRectLightSpecular(worldNormal: vec3f, viewDir: vec3f, uv: vec2f) -> f32 {
     let mInv: mat3x3f = getLTCLightInvMat(uv);
-    return LTC_EvaluateRect( worldNormal, viewDir, vPositionW, mInv, dLTCCoords );
+    return LTC_EvaluateRect( worldNormal, viewDir, litArgs_worldPosition, mInv, dLTCCoords );
 }
 
 fn getRectLightSpecular(worldNormal: vec3f, viewDir: vec3f) -> f32 {
@@ -377,7 +383,7 @@ fn getRectLightSpecular(worldNormal: vec3f, viewDir: vec3f) -> f32 {
 
 fn calcDiskLightSpecular(worldNormal: vec3f, viewDir: vec3f, uv: vec2f) -> f32 {
     let mInv: mat3x3f = getLTCLightInvMat(uv);
-    return LTC_EvaluateDisk( worldNormal, viewDir, vPositionW, mInv, dLTCCoords );
+    return LTC_EvaluateDisk( worldNormal, viewDir, litArgs_worldPosition, mInv, dLTCCoords );
 }
 
 fn getDiskLightSpecular(worldNormal: vec3f, viewDir: vec3f) -> f32 {
@@ -387,4 +393,19 @@ fn getDiskLightSpecular(worldNormal: vec3f, viewDir: vec3f) -> f32 {
 fn getSphereLightSpecular(worldNormal: vec3f, viewDir: vec3f) -> f32 {
     return calcDiskLightSpecular(worldNormal, viewDir, dLTCUV);
 }
+
+#ifdef LIT_CLEARCOAT
+    // the clear coat specular, with the LTC matrix of the clear coat gloss and normal
+    fn getRectLightSpecularCC(worldNormal: vec3f, viewDir: vec3f) -> f32 {
+        return calcRectLightSpecular(worldNormal, viewDir, ccLTCUV);
+    }
+
+    fn getDiskLightSpecularCC(worldNormal: vec3f, viewDir: vec3f) -> f32 {
+        return calcDiskLightSpecular(worldNormal, viewDir, ccLTCUV);
+    }
+
+    fn getSphereLightSpecularCC(worldNormal: vec3f, viewDir: vec3f) -> f32 {
+        return calcDiskLightSpecular(worldNormal, viewDir, ccLTCUV);
+    }
+#endif
 `;

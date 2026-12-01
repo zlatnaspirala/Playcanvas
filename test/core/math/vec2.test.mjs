@@ -87,6 +87,32 @@ describe('Vec2', function () {
 
     });
 
+    describe('#angleTo', function () {
+
+        it('returns 0 for the same direction', function () {
+            expect(new Vec2(1, 2).angleTo(new Vec2(1, 2))).to.equal(0);
+            expect(new Vec2(1, 2).angleTo(new Vec2(2, 4))).to.equal(0);
+        });
+
+        it('returns 180 for opposite directions', function () {
+            expect(new Vec2(1, 2).angleTo(new Vec2(-1, -2))).to.be.closeTo(180, 0.00001);
+        });
+
+        it('measures clockwise like angle() and rotate()', function () {
+            expect(new Vec2(0, 1).angleTo(new Vec2(1, 0))).to.be.closeTo(90, 0.00001);
+            expect(new Vec2(1, 0).angleTo(new Vec2(0, 1))).to.be.closeTo(-90, 0.00001);
+            expect(new Vec2(0, 10).angleTo(new Vec2(1, -1))).to.be.closeTo(135, 0.00001);
+        });
+
+        it('matches the angle that rotate() turns by', function () {
+            const a = new Vec2(3, 1);
+            const b = a.clone().rotate(40);
+            expect(a.angleTo(b)).to.be.closeTo(40, 0.00001);
+            expect(b.angleTo(a)).to.be.closeTo(-40, 0.00001);
+        });
+
+    });
+
     describe('#ceil', function () {
 
         it('leaves integers unchanged', function () {
@@ -159,6 +185,36 @@ describe('Vec2', function () {
             const v1 = new Vec2(10, 0);
             const distance = v1.distance(v1);
             expect(distance).to.equal(0);
+        });
+
+    });
+
+    describe('#distanceSq', function () {
+
+        it('calculates the squared distance between two vectors', function () {
+            const v1 = new Vec2();
+            const v2 = new Vec2(10, 0);
+            const distanceSq = v1.distanceSq(v2);
+            expect(distanceSq).to.equal(100);
+        });
+
+        it('squares the difference of every component', function () {
+            const v1 = new Vec2(1, 2);
+            const v2 = new Vec2(4, 6);
+            const distanceSq = v1.distanceSq(v2);
+            expect(distanceSq).to.equal(25);
+        });
+
+        it('returns the same squared distance in either direction', function () {
+            const v1 = new Vec2(1, 2);
+            const v2 = new Vec2(4, 6);
+            expect(v1.distanceSq(v2)).to.equal(v2.distanceSq(v1));
+        });
+
+        it('returns zero for the squared distance between the same vector', function () {
+            const v1 = new Vec2(10, 0);
+            const distanceSq = v1.distanceSq(v1);
+            expect(distanceSq).to.equal(0);
         });
 
     });

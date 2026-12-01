@@ -3,15 +3,13 @@ import { Vec3 } from '../../core/math/vec3.js';
 import { Vec4 } from '../../core/math/vec4.js';
 import { Ray } from '../../core/shape/ray.js';
 import { Mouse } from '../../platform/input/mouse.js';
+import { acquireTouchAction, releaseTouchAction } from '../../platform/input/touch-action.js';
 import { getTouchTargetCoords } from '../../platform/input/touch-event.js';
 import { getApplication } from '../globals.js';
 
 /**
  * @import { CameraComponent } from '../components/camera/component.js'
  * @import { ElementComponent } from '../components/element/component.js'
- * @import { MouseEvent } from '../../platform/input/mouse-event.js'
- * @import { TouchEvent } from '../../platform/input/touch-event.js'
- * @import { Touch } from '../../platform/input/touch-event.js'
  * @import { XrInputSource } from '../xr/xr-input-source.js'
  */
 
@@ -128,7 +126,8 @@ class ElementInputEvent {
     /**
      * Create a new ElementInputEvent instance.
      *
-     * @param {MouseEvent|TouchEvent} event - MouseEvent or TouchEvent that was originally raised.
+     * @param {globalThis.MouseEvent|globalThis.TouchEvent|XRInputSourceEvent|null} event - The
+     * browser event that was originally raised, or null if there was none.
      * @param {ElementComponent} element - The ElementComponent that this event was originally
      * raised on.
      * @param {CameraComponent} camera - The CameraComponent that this event was originally raised
@@ -136,9 +135,11 @@ class ElementInputEvent {
      */
     constructor(event, element, camera) {
         /**
-         * MouseEvent or TouchEvent that was originally raised.
+         * The browser event that was originally raised: a MouseEvent, TouchEvent or
+         * XRInputSourceEvent. It is null when no browser event caused this one, as for
+         * `selectmove`.
          *
-         * @type {MouseEvent|TouchEvent}
+         * @type {globalThis.MouseEvent|globalThis.TouchEvent|XRInputSourceEvent|null}
          */
         this.event = event;
 
@@ -181,8 +182,8 @@ class ElementMouseEvent extends ElementInputEvent {
     /**
      * Create an instance of an ElementMouseEvent.
      *
-     * @param {MouseEvent} event - The MouseEvent that
-     * was originally raised.
+     * @param {globalThis.MouseEvent|globalThis.WheelEvent} event - The browser MouseEvent or
+     * WheelEvent that was originally raised.
      * @param {ElementComponent} element - The
      * ElementComponent that this event was originally raised on.
      * @param {CameraComponent} camera - The
@@ -266,7 +267,8 @@ class ElementMouseEvent extends ElementInputEvent {
 }
 
 /**
- * Represents a TouchEvent fired on a {@link ElementComponent}.
+ * Represents a TouchEvent fired on a {@link ElementComponent}. It carries the browser's own
+ * TouchEvent and Touch objects.
  *
  * @category User Interface
  */
@@ -274,14 +276,14 @@ class ElementTouchEvent extends ElementInputEvent {
     /**
      * Create an instance of an ElementTouchEvent.
      *
-     * @param {TouchEvent} event - The TouchEvent that was originally raised.
+     * @param {globalThis.TouchEvent} event - The browser TouchEvent that was originally raised.
      * @param {ElementComponent} element - The
      * ElementComponent that this event was originally raised on.
      * @param {CameraComponent} camera - The
      * CameraComponent that this event was originally raised via.
      * @param {number} x - The x coordinate of the touch that triggered the event.
      * @param {number} y - The y coordinate of the touch that triggered the event.
-     * @param {Touch} touch - The touch object that triggered the event.
+     * @param {globalThis.Touch} touch - The browser Touch that triggered the event.
      */
     constructor(event, element, camera, x, y, touch) {
         super(event, element, camera);
@@ -290,22 +292,23 @@ class ElementTouchEvent extends ElementInputEvent {
          * The Touch objects representing all current points of contact with the surface,
          * regardless of target or changed status.
          *
-         * @type {Touch[]}
+         * @type {globalThis.TouchList}
          */
         this.touches = event.touches;
         /**
          * The Touch objects representing individual points of contact whose states changed between
          * the previous touch event and this one.
          *
-         * @type {Touch[]}
+         * @type {globalThis.TouchList}
          */
         this.changedTouches = event.changedTouches;
         this.x = x;
         this.y = y;
         /**
-         * The touch object that triggered the event.
+         * The browser Touch that triggered the event. Match a touch across events by its
+         * `identifier`.
          *
-         * @type {Touch}
+         * @type {globalThis.Touch}
          */
         this.touch = touch;
     }
@@ -320,7 +323,8 @@ class ElementSelectEvent extends ElementInputEvent {
     /**
      * Create an instance of an ElementSelectEvent.
      *
-     * @param {XRInputSourceEvent} event - The XRInputSourceEvent that was originally raised.
+     * @param {XRInputSourceEvent|null} event - The XRInputSourceEvent that was originally raised,
+     * or null if there was none.
      * @param {ElementComponent} element - The
      * ElementComponent that this event was originally raised on.
      * @param {CameraComponent} camera - The
@@ -344,6 +348,10 @@ class ElementSelectEvent extends ElementInputEvent {
  * Handles mouse and touch events for {@link ElementComponent}s. When input events occur on an
  * ElementComponent this fires the appropriate events on the ElementComponent.
  *
+ * Relevant Engine API examples:
+ *
+ * - [Input events](https://playcanvas.github.io/#/user-interface/input-events)
+ *
  * @category User Interface
  */
 class ElementInput {
@@ -360,6 +368,7 @@ class ElementInput {
         this._app = null;
         this._attached = false;
         this._target = null;
+        this._touchActionAcquired = false;
 
         // force disable all element input events
         this._enabled = true;
@@ -419,29 +428,36 @@ class ElementInput {
      * @param {Element} domElement - The DOM element.
      */
     attach(domElement) {
+        // moving to another element only moves the DOM listeners. The XR subscriptions do not
+        // depend on the element, and removing them would disconnect an active XR session
         if (this._attached) {
-            this._attached = false;
-            this.detach();
+            this._detachDomEvents();
         }
 
         this._target = domElement;
         this._attached = true;
 
-        const opts = platform.passiveEvents ? { passive: true } : false;
+        /** @type {AddEventListenerOptions} */
+        const options = { passive: true };
         if (this._useMouse) {
-            window.addEventListener('mouseup', this._upHandler, opts);
-            window.addEventListener('mousedown', this._downHandler, opts);
-            window.addEventListener('mousemove', this._moveHandler, opts);
-            window.addEventListener('wheel', this._wheelHandler, opts);
+            window.addEventListener('mouseup', this._upHandler, options);
+            window.addEventListener('mousedown', this._downHandler, options);
+            window.addEventListener('mousemove', this._moveHandler, options);
+            window.addEventListener('wheel', this._wheelHandler, options);
         }
 
         if (this._useTouch && platform.touch) {
-            this._target.addEventListener('touchstart', this._touchstartHandler, opts);
+            this._target.addEventListener('touchstart', this._touchstartHandler, options);
             // Passive is not used for the touchend event because some components need to be
             // able to call preventDefault(). See notes in button/component.js for more details.
             this._target.addEventListener('touchend', this._touchendHandler, false);
             this._target.addEventListener('touchmove', this._touchmoveHandler, false);
             this._target.addEventListener('touchcancel', this._touchcancelHandler, false);
+
+            // a touch drag on an element, such as a scroll view, would otherwise scroll or zoom
+            // the page, which cancels it
+            acquireTouchAction(this._target);
+            this._touchActionAcquired = true;
         }
 
         this.attachSelectEvents();
@@ -463,22 +479,7 @@ class ElementInput {
      */
     detach() {
         if (!this._attached) return;
-        this._attached = false;
-
-        const opts = platform.passiveEvents ? { passive: true } : false;
-        if (this._useMouse) {
-            window.removeEventListener('mouseup', this._upHandler, opts);
-            window.removeEventListener('mousedown', this._downHandler, opts);
-            window.removeEventListener('mousemove', this._moveHandler, opts);
-            window.removeEventListener('wheel', this._wheelHandler, opts);
-        }
-
-        if (this._useTouch) {
-            this._target.removeEventListener('touchstart', this._touchstartHandler, opts);
-            this._target.removeEventListener('touchend', this._touchendHandler, false);
-            this._target.removeEventListener('touchmove', this._touchmoveHandler, false);
-            this._target.removeEventListener('touchcancel', this._touchcancelHandler, false);
-        }
+        this._detachDomEvents();
 
         if (this._selectEventsAttached) {
             this._selectEventsAttached = false;
@@ -491,6 +492,36 @@ class ElementInput {
         }
 
         this._target = null;
+    }
+
+    /**
+     * Removes the mouse and touch listeners from the DOM element, and releases its touch-action.
+     *
+     * @private
+     */
+    _detachDomEvents() {
+        this._attached = false;
+
+        /** @type {AddEventListenerOptions} */
+        const options = { passive: true };
+        if (this._useMouse) {
+            window.removeEventListener('mouseup', this._upHandler, options);
+            window.removeEventListener('mousedown', this._downHandler, options);
+            window.removeEventListener('mousemove', this._moveHandler, options);
+            window.removeEventListener('wheel', this._wheelHandler, options);
+        }
+
+        if (this._useTouch) {
+            this._target.removeEventListener('touchstart', this._touchstartHandler, options);
+            this._target.removeEventListener('touchend', this._touchendHandler, false);
+            this._target.removeEventListener('touchmove', this._touchmoveHandler, false);
+            this._target.removeEventListener('touchcancel', this._touchcancelHandler, false);
+        }
+
+        if (this._touchActionAcquired) {
+            this._touchActionAcquired = false;
+            releaseTouchAction(this._target);
+        }
     }
 
     /**
@@ -673,9 +704,11 @@ class ElementInput {
     }
 
     _handleTouchMove(event) {
-        // call preventDefault to avoid issues in Chrome Android:
-        // http://wilsonpage.co.uk/touch-events-in-chrome-android/
-        event.preventDefault();
+        // Stop the browser from scrolling or zooming during the drag. Once the browser has started
+        // a scroll the event is not cancelable, and calling preventDefault only logs a warning.
+        if (event.cancelable) {
+            event.preventDefault();
+        }
 
         if (!this._enabled) return;
 
@@ -788,6 +821,7 @@ class ElementInput {
     }
 
     _onXrEnd() {
+        this.app.xr.off('end', this._onXrEnd, this);
         this.app.xr.off('update', this._onXrUpdate, this);
         this.app.xr.input.off('selectstart', this._onSelectStart, this);
         this.app.xr.input.off('selectend', this._onSelectEnd, this);
@@ -1194,6 +1228,17 @@ class ElementInput {
         }
 
         return _accumulatedScale;
+    }
+
+    /**
+     * Gets the mouse wheel value.
+     *
+     * @type {number}
+     * @ignore
+     * @deprecated Use {@link ElementMouseEvent#wheelDelta} instead.
+     */
+    get wheel() {
+        return this.wheelDelta * -2;
     }
 }
 

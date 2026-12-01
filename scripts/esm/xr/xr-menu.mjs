@@ -18,6 +18,17 @@ const FINGER_JOINTS = [
 ];
 
 /**
+ * Whether an input source is a bare tracked hand. Some runtimes (SteamVR) also give a controller a
+ * hand, posed from its finger sensors; it keeps its buttons and thumbsticks, so it stays a
+ * controller. A bare hand has a generic-hand profile, or a gamepad with no axes.
+ *
+ * @param {XrInputSource} inputSource - The input source.
+ * @returns {boolean} True for a bare hand.
+ */
+const isHand = inputSource => !!inputSource.hand &&
+    (!inputSource.gamepad?.axes.length || inputSource.profiles.some(profile => profile.startsWith('generic-hand')));
+
+/**
  * Provides a hybrid WebXR menu system that supports Hand Tracking ("Palm Up" gesture),
  * Controller button toggle, and an always-visible camera-anchored mode for debug HUDs. The
  * menu automatically picks the right input mode and switches between hand-anchored,
@@ -432,8 +443,11 @@ class XrMenu extends Script {
         // Create menu container and UI
         this._createMenu();
 
-        // Hide menu initially
-        this._setMenuVisible(false);
+        // Hide the menu until an XR session shows it. This can't go through
+        // _setMenuVisible(false) — _menuVisible is already false, so it early-outs and leaves the
+        // container enabled at the element opacities _createButton assigned, which renders the
+        // menu at the world origin outside XR.
+        this._hideImmediate();
 
         // Listen for XR input sources
         this.app.xr.input.on('add', this._onInputSourceAdd, this);
@@ -474,10 +488,33 @@ class XrMenu extends Script {
     }
 
     _onXrEnd() {
+        // _setMenuVisible fires 'xr:menu:active' for listeners when the menu was open, but only
+        // requests the fade-out — which update() can no longer advance now that the session has
+        // ended. _hideImmediate finishes the job, otherwise the menu stays frozen in the world at
+        // its last headset-relative pose.
         this._setMenuVisible(false);
+        this._hideImmediate();
         this._inputSources.clear();
         this._activeInputSource = null;
         this._followInitialized = false;
+    }
+
+    /**
+     * Hides the menu at once, bypassing the opacity fade. Required whenever no XR session is
+     * running: the fade in {@link XrMenu#update} only advances while `xr.active` is true, so a hide
+     * requested outside a session (before the first one starts, or as one ends) would never
+     * complete and the menu would keep rendering in the world.
+     *
+     * @private
+     */
+    _hideImmediate() {
+        this._menuVisible = false;
+        this._currentOpacity = 0;
+        this._targetOpacity = 0;
+        this._updateMenuOpacity(0);
+        this._setHovered(null);
+        this._pressedButton = null;
+        if (this._menuContainer) this._menuContainer.enabled = false;
     }
 
     /**
@@ -1256,7 +1293,7 @@ class XrMenu extends Script {
      * @private
      */
     _getAnchor(inputSource) {
-        return inputSource.hand ?
+        return isHand(inputSource) ?
             this._getPalmAnchor(inputSource) :
             this._getControllerAnchor(inputSource);
     }
@@ -1312,7 +1349,7 @@ class XrMenu extends Script {
         // Find the other hand to use for touching
         let touchHand = null;
         for (const source of this._inputSources) {
-            if (source !== inputSource && source.hand && source.hand.tracking) {
+            if (source !== inputSource && isHand(source) && source.hand.tracking) {
                 touchHand = source.hand;
                 break;
             }
@@ -1439,7 +1476,7 @@ class XrMenu extends Script {
             if (!this._menuVisible) this._setMenuVisible(true);
             this._followCamera(dt);
             for (const source of this._inputSources) {
-                if (source.hand && source.hand.tracking) {
+                if (isHand(source) && source.hand.tracking) {
                     this._checkFingerTouch(source);
                     break;
                 }
@@ -1459,7 +1496,7 @@ class XrMenu extends Script {
         this._activeInputSource = inputSource;
 
         // Determine input mode and update accordingly
-        if (inputSource.hand) {
+        if (isHand(inputSource)) {
             this._updateHandMode(inputSource, dt);
         } else if (inputSource.grip) {
             this._updateControllerMode(inputSource, dt);
@@ -1545,7 +1582,7 @@ class XrMenu extends Script {
                 const br = corners[1];
                 const tl = corners[3];
 
-                // Width vector (BL -> BR) and height vector (BL -> TL), not normalised.
+                // Width vector (BL -> BR) and height vector (BL -> TL), not normalized.
                 tmpVec3A.sub2(br, bl);              // width vec
                 tmpVec3B.sub2(tl, bl);              // height vec
                 tmpVec3C.cross(tmpVec3A, tmpVec3B); // plane normal (length = w * h)
@@ -1560,7 +1597,7 @@ class XrMenu extends Script {
                 // Hit point relative to BL
                 tmpVec3D.copy(direction).mulScalar(t).add(origin).sub(bl);
 
-                // Project onto the (un-normalised) width and height vectors.
+                // Project onto the (un-normalized) width and height vectors.
                 // For a point inside the rectangle:
                 //   u = hit . widthVec   ∈ [0, widthVec.lengthSq]
                 //   v = hit . heightVec  ∈ [0, heightVec.lengthSq]

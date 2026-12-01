@@ -2,7 +2,7 @@ import { Debug } from '../../../core/debug.js';
 import { TRACEID_SHADER_COMPILE } from '../../../core/constants.js';
 import { now } from '../../../core/time.js';
 import { WebglShaderInput } from './webgl-shader-input.js';
-import { bindGroupNames, SHADERTAG_MATERIAL, semanticToLocation } from '../constants.js';
+import { bindGroupNames, TRANSFORM_FEEDBACK_SEPARATE, SHADERTAG_MATERIAL, semanticToLocation } from '../constants.js';
 import { DeviceCache } from '../device-cache.js';
 import { DebugGraphics } from '../debug-graphics.js';
 import { WebglShaderProcessorGLSL } from './webgl-shader-processor-glsl.js';
@@ -59,9 +59,6 @@ class WebglShader {
 
         // kick off linking, as this is non-blocking too
         this.link(shader.device, shader);
-
-        // add it to a device list of all shaders
-        shader.device.shaders.push(shader);
     }
 
     /**
@@ -188,7 +185,13 @@ class WebglShader {
                 }
             }
 
-            gl.transformFeedbackVaryings(glProgram, outNames, gl.INTERLEAVED_ATTRIBS);
+            /** @type {number} */
+            let bufferMode = gl.INTERLEAVED_ATTRIBS;
+            if (definition.feedbackVaryingsMode === TRANSFORM_FEEDBACK_SEPARATE) {
+                bufferMode = gl.SEPARATE_ATTRIBS;
+            }
+
+            gl.transformFeedbackVaryings(glProgram, outNames, bufferMode);
         }
 
         // map all vertex input attributes to fixed locations
@@ -210,12 +213,10 @@ class WebglShader {
             this.compileDuration = now() - startTime;
         });
 
-        // #if _PROFILER
         device._shaderStats.linked++;
         if (definition.tag === SHADERTAG_MATERIAL) {
             device._shaderStats.materialShaders++;
         }
-        // #endif
     }
 
     /**
@@ -246,13 +247,11 @@ class WebglShader {
         let glShader = shaderCache.map.get(src);
 
         if (!glShader) {
-            // #if _PROFILER
             const startTime = now();
             device.fire('shader:compile:start', {
                 timestamp: startTime,
                 target: device
             });
-            // #endif
 
             glShader = gl.createShader(isVertexShader ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER);
 
@@ -261,7 +260,6 @@ class WebglShader {
 
             shaderCache.map.set(src, glShader);
 
-            // #if _PROFILER
             const endTime = now();
             device.fire('shader:compile:end', {
                 timestamp: endTime,
@@ -274,7 +272,6 @@ class WebglShader {
             } else {
                 device._shaderStats.fsCompiled++;
             }
-            // #endif
         }
 
         return glShader;
@@ -298,13 +295,11 @@ class WebglShader {
         const glProgram = this.glProgram;
         const definition = shader.definition;
 
-        // #if _PROFILER
         const startTime = now();
         device.fire('shader:link:start', {
             timestamp: startTime,
             target: device
         });
-        // #endif
 
         // this is the main thead blocking part of the shader compilation, time it
         let linkStartTime = 0;
@@ -411,14 +406,12 @@ class WebglShader {
 
         shader.ready = true;
 
-        // #if _PROFILER
         const endTime = now();
         device.fire('shader:link:end', {
             timestamp: endTime,
             target: device
         });
         device._shaderStats.compileTime += endTime - startTime;
-        // #endif
 
         Debug.call(() => {
             const duration = now() - linkStartTime;
@@ -519,6 +512,19 @@ class WebglShader {
 
         return [code, error];
     }
+
+    // #if _DEBUG
+    /**
+     * See {@link Shader#debugReadsUniform}.
+     *
+     * @param {Shader} shader - The shader.
+     * @param {string} name - The name of the uniform.
+     * @returns {boolean} Whether the linked program has the uniform active.
+     */
+    debugReadsUniform(shader, name) {
+        return this.uniforms.some(uniform => uniform.scopeId.name === name);
+    }
+    // #endif
 }
 
 export { WebglShader };

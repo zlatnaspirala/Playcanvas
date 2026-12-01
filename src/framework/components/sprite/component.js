@@ -24,11 +24,11 @@ import { SpriteAnimationClip } from './sprite-animation-clip.js';
 
 const PARAM_EMISSIVE_MAP = 'texture_emissiveMap';
 const PARAM_OPACITY_MAP = 'texture_opacityMap';
-const PARAM_EMISSIVE = 'material_emissive';
-const PARAM_OPACITY = 'material_opacity';
+const PARAM_COLOR = 'mesh_color';
 const PARAM_INNER_OFFSET = 'innerOffset';
 const PARAM_OUTER_SCALE = 'outerScale';
 const PARAM_ATLAS_RECT = 'atlasRect';
+const tempColor = new Color();
 
 /**
  * The SpriteComponent enables an {@link Entity} to render a simple static sprite or sprite
@@ -163,7 +163,7 @@ class SpriteComponent extends Component {
     _color = new Color(1, 1, 1, 1);
 
     /** @private */
-    _colorUniform = new Float32Array(3);
+    _colorUniform = new Float32Array(4);
 
     /** @private */
     _speed = 1;
@@ -406,7 +406,7 @@ class SpriteComponent extends Component {
     }
 
     /**
-     * Sets the color tint of the sprite.
+     * Sets the color tint of the sprite, specified in sRGB color space.
      *
      * @type {Color}
      */
@@ -416,15 +416,12 @@ class SpriteComponent extends Component {
         this._color.b = value.b;
 
         if (this._meshInstance) {
-            this._colorUniform[0] = this._color.r;
-            this._colorUniform[1] = this._color.g;
-            this._colorUniform[2] = this._color.b;
-            this._meshInstance.setParameter(PARAM_EMISSIVE, this._colorUniform);
+            this._updateColor();
         }
     }
 
     /**
-     * Gets the color tint of the sprite. Use the setter to update the tint.
+     * Gets the color tint of the sprite in sRGB color space. Use the setter to update the tint.
      *
      * @type {Readonly<Color>}
      */
@@ -440,7 +437,8 @@ class SpriteComponent extends Component {
     set opacity(value) {
         this._color.a = value;
         if (this._meshInstance) {
-            this._meshInstance.setParameter(PARAM_OPACITY, value);
+            this._colorUniform[3] = value;
+            this._meshInstance.setParameter(PARAM_COLOR, this._colorUniform);
         }
     }
 
@@ -454,7 +452,9 @@ class SpriteComponent extends Component {
     }
 
     /**
-     * Sets the dictionary that contains {@link SpriteAnimationClip}s.
+     * Sets the dictionary that contains {@link SpriteAnimationClip}s. Each entry can also be the
+     * data of a clip, as {@link addClip} takes it, in which case its key names a clip that has no
+     * name.
      *
      * @type {Object<string, SpriteAnimationClip>}
      */
@@ -472,7 +472,7 @@ class SpriteComponent extends Component {
         for (const name in this._clips) {
             let found = false;
             for (const key in value) {
-                if (value[key].name === name) {
+                if ((value[key].name ?? key) === name) {
                     found = true;
                     this._clips[name].fps = value[key].fps;
                     this._clips[name].loop = value[key].loop;
@@ -494,9 +494,9 @@ class SpriteComponent extends Component {
 
         // add clips that do not exist
         for (const key in value) {
-            if (this._clips[value[key].name]) continue;
+            if (this._clips[value[key].name ?? key]) continue;
 
-            this.addClip(value[key]);
+            this._addNamedClip(key, value[key]);
         }
 
         // auto play clip
@@ -805,6 +805,12 @@ class SpriteComponent extends Component {
     }
 
     onBeforeRemove() {
+        // removing a component does not disable it first, so undo what onEnable set up. This runs
+        // before the clips are torn down below, as onDisable stops the current clip.
+        if (this.enabled && this.entity.enabled) {
+            this.onDisable();
+        }
+
         this._currentClip = null;
 
         if (this._defaultClip) {
@@ -862,6 +868,17 @@ class SpriteComponent extends Component {
         this._inLayers = false;
     }
 
+    /** @private */
+    _updateColor() {
+        // Color uniforms are in linear space.
+        tempColor.linear(this._color);
+        this._colorUniform[0] = tempColor.r;
+        this._colorUniform[1] = tempColor.g;
+        this._colorUniform[2] = tempColor.b;
+        this._colorUniform[3] = this._color.a;
+        this._meshInstance.setParameter(PARAM_COLOR, this._colorUniform);
+    }
+
     // Set the desired mesh on the mesh instance
     _showFrame(frame) {
         if (!this.sprite) return;
@@ -889,16 +906,11 @@ class SpriteComponent extends Component {
         // create mesh instance if it doesn't exist yet
         if (!this._meshInstance) {
             this._meshInstance = new MeshInstance(mesh, this._material, this._node);
-            this._meshInstance.castShadow = false;
-            this._meshInstance.receiveShadow = false;
+            this._meshInstance.castShadows = false;
+            this._meshInstance.receiveShadows = false;
             this._meshInstance.drawOrder = this._drawOrder;
 
-            // set overrides on mesh instance
-            this._colorUniform[0] = this._color.r;
-            this._colorUniform[1] = this._color.g;
-            this._colorUniform[2] = this._color.b;
-            this._meshInstance.setParameter(PARAM_EMISSIVE, this._colorUniform);
-            this._meshInstance.setParameter(PARAM_OPACITY, this._color.a);
+            this._updateColor();
 
             // now that we created the mesh instance, add it to the layers
             if (this.enabled && this.entity.enabled) {
@@ -1059,10 +1071,11 @@ class SpriteComponent extends Component {
     }
 
     _onLayersChanged(oldComp, newComp) {
-        oldComp.off('add', this._onLayerAdded, this);
-        oldComp.off('remove', this._onLayerRemoved, this);
-        newComp.on('add', this._onLayerAdded, this);
-        newComp.on('remove', this._onLayerRemoved, this);
+        // store the new handles, so that onDisable can unsubscribe from the current composition
+        this._evtLayerAdded?.off();
+        this._evtLayerAdded = newComp.on('add', this._onLayerAdded, this);
+        this._evtLayerRemoved?.off();
+        this._evtLayerRemoved = newComp.on('remove', this._onLayerRemoved, this);
 
         if (this.enabled && this.entity.enabled) {
             this.addToLayers();
@@ -1095,7 +1108,21 @@ class SpriteComponent extends Component {
      * @param {boolean} [data.loop] - Whether to loop the animation clip.
      * @param {number|Asset} [data.spriteAsset] - The asset id or
      * the {@link Asset} of the sprite that this clip will play.
+     * @param {Sprite} [data.sprite] - The sprite that this clip will play, for a clip with no
+     * sprite asset, such as one whose sprite is built from the frames of a {@link TextureAtlas}.
      * @returns {SpriteAnimationClip} The new clip that was added.
+     * @example
+     * // a clip of four frames of a texture atlas
+     * const clip = entity.sprite.addClip({
+     *     name: 'walk',
+     *     fps: 12,
+     *     loop: true,
+     *     sprite: new Sprite(app.graphicsDevice, {
+     *         atlas: atlas,
+     *         frameKeys: ['walk-0', 'walk-1', 'walk-2', 'walk-3'],
+     *         pixelsPerUnit: 16
+     *     })
+     * });
      */
     addClip(data) {
         const clip = new SpriteAnimationClip(this, {
@@ -1105,6 +1132,11 @@ class SpriteComponent extends Component {
             spriteAsset: data.spriteAsset
         });
 
+        // a sprite asset provides the sprite of its clip, when it loads
+        if (data.sprite && !data.spriteAsset) {
+            clip.sprite = data.sprite;
+        }
+
         this._clips[data.name] = clip;
 
         if (clip.name && clip.name === this._autoPlayClip) {
@@ -1112,6 +1144,28 @@ class SpriteComponent extends Component {
         }
 
         return clip;
+    }
+
+    /**
+     * Adds a clip from an entry of a dictionary of clips. An entry with no name is named by its
+     * key.
+     *
+     * @param {string} key - The key of the entry.
+     * @param {object} data - The clip data, as {@link addClip} takes it.
+     * @returns {SpriteAnimationClip} The new clip that was added.
+     * @ignore
+     */
+    _addNamedClip(key, data) {
+        if (data.name !== undefined) {
+            return this.addClip(data);
+        }
+        return this.addClip({
+            name: key,
+            fps: data.fps,
+            loop: data.loop,
+            spriteAsset: data.spriteAsset,
+            sprite: data.sprite
+        });
     }
 
     /**

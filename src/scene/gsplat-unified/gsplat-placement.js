@@ -62,15 +62,28 @@ class GSplatPlacement {
     lodIndex = 0;
 
     /**
-     * Base distance for the first LOD transition (LOD 0 to LOD 1).
+     * Minimum allowed LOD index (inclusive). Clamped to the asset's valid range at use.
+     *
+     * @private
+     */
+    _lodRangeMin = 0;
+
+    /**
+     * Maximum allowed LOD index (inclusive). Clamped to the asset's valid range at use.
+     *
+     * @private
+     */
+    _lodRangeMax = 99;
+
+    /**
+     * Distance of the first LOD transition, from LOD 0 to LOD 1, in world units.
      *
      * @private
      */
     _lodBaseDistance = 5;
 
     /**
-     * Geometric multiplier between successive LOD distance thresholds.
-     * Distance for LOD level i is: lodBaseDistance * lodMultiplier^i.
+     * Factor between successive LOD transition distances.
      *
      * @private
      */
@@ -103,20 +116,6 @@ class GSplatPlacement {
     get lodMultiplier() {
         return this._lodMultiplier;
     }
-
-    /**
-     * Minimum allowed LOD index (inclusive). Clamped to the asset's valid range at use.
-     *
-     * @private
-     */
-    _lodRangeMin = 0;
-
-    /**
-     * Maximum allowed LOD index (inclusive). Clamped to the asset's valid range at use.
-     *
-     * @private
-     */
-    _lodRangeMax = 99;
 
     /**
      * @type {number}
@@ -312,16 +311,6 @@ class GSplatPlacement {
         const aabb = this._aabb ?? this.resource?.aabb;
         Debug.assert(aabb, 'GSplatPlacement.aabb is null - resource.aabb must be set');
         return /** @type {BoundingBox} */ (aabb);
-    }
-
-    /**
-     * Computes the LOD distance threshold for a given level using the geometric progression.
-     *
-     * @param {number} level - The LOD level index.
-     * @returns {number} The distance threshold for the given LOD level.
-     */
-    getLodDistance(level) {
-        return this.lodBaseDistance * Math.pow(this.lodMultiplier, level);
     }
 
     /**

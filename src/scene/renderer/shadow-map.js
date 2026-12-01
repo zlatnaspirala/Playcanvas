@@ -88,7 +88,7 @@ class ShadowMap {
 
         let filter = FILTER_LINEAR;
         if (shadowType === SHADOW_VSM_32F) {
-            filter = device.extTextureFloatLinear ? FILTER_LINEAR : FILTER_NEAREST;
+            filter = device.textureFloatFilterable ? FILTER_LINEAR : FILTER_NEAREST;
         }
         if (shadowType === SHADOW_PCSS_32F) {
             // we're sampling and comparing depth, so need nearest filtering
@@ -97,9 +97,7 @@ class ShadowMap {
         }
 
         const texture = new Texture(device, {
-            // #if _PROFILER
             profilerHint: TEXHINT_SHADOWMAP,
-            // #endif
             format: format,
             width: size,
             height: size,
@@ -146,9 +144,7 @@ class ShadowMap {
         const filter = isPcss ? FILTER_NEAREST : FILTER_LINEAR;
 
         const cubemap = new Texture(device, {
-            // #if _PROFILER
             profilerHint: TEXHINT_SHADOWMAP,
-            // #endif
             format: shadowInfo?.format,
             width: size,
             height: size,

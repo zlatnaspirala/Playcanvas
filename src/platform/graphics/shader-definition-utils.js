@@ -7,17 +7,9 @@ import {
     SHADERLANGUAGE_GLSL,
     primitiveGlslToWgslTypeMap
 } from './constants.js';
-import gles3FS from './shader-chunks/frag/gles3.js';
-import gles3VS from './shader-chunks/vert/gles3.js';
-import webgpuFS from './shader-chunks/frag/webgpu.js';
-import webgpuVS from './shader-chunks/vert/webgpu.js';
-import wgslFS from './shader-chunks/frag/webgpu-wgsl.js';
-import wgslVS from './shader-chunks/vert/webgpu-wgsl.js';
-import sharedGLSL from './shader-chunks/frag/shared.js';
-import sharedWGSL from './shader-chunks/frag/shared-wgsl.js';
-import halfTypes from './shader-chunks/frag/half-types.js';
 
 /**
+ * @import { TRANSFORM_FEEDBACK_INTERLEAVED, TRANSFORM_FEEDBACK_SEPARATE } from './constants.js'
  * @import { GraphicsDevice } from './graphics-device.js'
  */
 
@@ -58,20 +50,25 @@ class ShaderDefinitionUtils {
      * @param {string[]} [options.feedbackVaryings] - A list of shader output variable
      * names that will be captured when using transform feedback. This setting is only effective
      * if the useTransformFeedback property is enabled.
+     * @param {number} [options.feedbackVaryingsMode] - Specifies how transform feedback varyings
+     * are written into GPU buffers. Use {@link TRANSFORM_FEEDBACK_INTERLEAVED} to pack all captured
+     * varyings into a single buffer, or {@link TRANSFORM_FEEDBACK_SEPARATE} to store each varying
+     * in its own buffer. This setting is only effective when useTransformFeedback property is enabled.
+     * Defaults to {@link TRANSFORM_FEEDBACK_INTERLEAVED}.
      * @param {boolean} [options.useTransformFeedback] - Whether to use transform feedback. Defaults
      * to false.
      * @param {Map<string, string>} [options.vertexIncludes] - A map containing key-value pairs of
      * include names and their content. These are used for resolving #include directives in the
      * vertex shader source.
-     * @param {Map<string, string>} [options.vertexDefines] - A map containing key-value pairs of
-     * define names and their values. These are used for resolving #ifdef style of directives in the
-     * vertex code.
+     * @param {Map<string, string|number|boolean>} [options.vertexDefines] - A map containing
+     * key-value pairs of define names and their values. These are used for resolving #ifdef style
+     * of directives in the vertex code.
      * @param {Map<string, string>} [options.fragmentIncludes] - A map containing key-value pairs
      * of include names and their content. These are used for resolving #include directives in the
      * fragment shader source.
-     * @param {Map<string, string>} [options.fragmentDefines] - A map containing key-value pairs of
-     * define names and their values. These are used for resolving #ifdef style of directives in the
-     * fragment code.
+     * @param {Map<string, string|number|boolean>} [options.fragmentDefines] - A map containing
+     * key-value pairs of define names and their values. These are used for resolving #ifdef style
+     * of directives in the fragment code.
      * @param {string | string[]} [options.fragmentOutputTypes] - Fragment shader output types,
      * which default to vec4. Passing a string will set the output type for all color attachments.
      * Passing an array will set the output type for each color attachment.
@@ -97,9 +94,7 @@ class ShaderDefinitionUtils {
             return fragmentOutputTypes;
         };
 
-        const getDefines = (gpu, gl2, isVertex, options) => {
-
-            const deviceIntro = device.isWebGPU ? gpu : gl2;
+        const getDefines = (deviceIntro, isVertex, options) => {
 
             // a define per supported color attachment, which strips out unsupported output definitions in the deviceIntro
             let attachmentsDefine = '';
@@ -155,14 +150,21 @@ class ShaderDefinitionUtils {
         const fragmentDefinesCode = ShaderDefinitionUtils.getDefinesCode(device, options.fragmentDefines);
         const wgsl = options.shaderLanguage === SHADERLANGUAGE_WGSL;
 
+        // the headers come from the device, so that each device only brings its own into a bundle
+        const platformChunks = wgsl ? device.platformChunksWGSL : device.platformChunksGLSL;
+        Debug.assert(platformChunks, `Graphics device ${device.deviceType} does not support ${wgsl ? 'WGSL' : 'GLSL'} shaders, shader ${name}`);
+        const { vertexHeader, fragmentHeader, shared } = platformChunks.chunks;
+
         if (wgsl) {
+
+            const halfTypes = platformChunks.chunks.halfTypes;
 
             vertCode = `
                 ${getDefinesWgsl(true, options)}
                 ${vertexDefinesCode}
                 ${halfTypes}
-                ${wgslVS}
-                ${sharedWGSL}
+                ${vertexHeader}
+                ${shared}
                 ${options.vertexCode}
             `;
 
@@ -170,8 +172,8 @@ class ShaderDefinitionUtils {
                 ${getDefinesWgsl(false, options)}
                 ${fragmentDefinesCode}
                 ${halfTypes}
-                ${wgslFS}
-                ${sharedWGSL}
+                ${fragmentHeader}
+                ${shared}
                 ${options.fragmentCode}
             `;
 
@@ -181,10 +183,10 @@ class ShaderDefinitionUtils {
 
             // vertex code
             vertCode = `${ShaderDefinitionUtils.versionCode(device) +
-                getDefines(webgpuVS, gles3VS, true, options) +
+                getDefines(vertexHeader, true, options) +
                 vertexDefinesCode +
                 ShaderDefinitionUtils.precisionCode(device)}
-                ${sharedGLSL}
+                ${shared}
                 ${ShaderDefinitionUtils.getShaderNameCode(name)}
                 ${options.vertexCode}`;
 
@@ -193,10 +195,10 @@ class ShaderDefinitionUtils {
             // fragment code
             fragCode = `${(options.fragmentPreamble || '') +
                 ShaderDefinitionUtils.versionCode(device) +
-                getDefines(webgpuFS, gles3FS, false, options) +
+                getDefines(fragmentHeader, false, options) +
                 fragmentDefinesCode +
                 ShaderDefinitionUtils.precisionCode(device)}
-                ${sharedGLSL}
+                ${shared}
                 ${ShaderDefinitionUtils.getShaderNameCode(name)}
                 ${options.fragmentCode}`;
         }
@@ -210,6 +212,7 @@ class ShaderDefinitionUtils {
             fincludes: options.fragmentIncludes,
             fshader: fragCode,
             feedbackVaryings: options.feedbackVaryings,
+            feedbackVaryingsMode: options.feedbackVaryingsMode,
             useTransformFeedback: options.useTransformFeedback,
             meshUniformBufferFormat: options.meshUniformBufferFormat,
             meshBindGroupFormat: options.meshBindGroupFormat,
@@ -264,7 +267,7 @@ class ShaderDefinitionUtils {
 
     /**
      * @param {GraphicsDevice} device - The graphics device.
-     * @param {Map<string, string>} [defines] - A map containing key-value pairs.
+     * @param {Map<string, string|number|boolean>} [defines] - A map containing key-value pairs.
      * @returns {string} The shader code for the defines.
      * @ignore
      */

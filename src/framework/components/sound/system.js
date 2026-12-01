@@ -4,7 +4,22 @@ import { SoundComponent } from './component.js';
 
 /**
  * @import { AppBase } from '../../app-base.js'
+ * @import { Entity } from '../../entity.js'
  * @import { SoundManager } from '../../../platform/sound/manager.js'
+ * @import { SoundSlot } from './slot.js'
+ */
+
+/**
+ * Options of the `sound` component accepted by {@link SoundComponentSystem} that differ from the
+ * properties of {@link SoundComponent}. Each replaces the same-named property of the options that
+ * {@link Entity#addComponent} derives from the component class; see
+ * {@link ComponentOptionsOverrides}.
+ *
+ * @typedef {object} SoundComponentOptionsOverrides
+ * @property {{ [name: string]: SoundSlot | { name?: string, volume?: number, pitch?: number, loop?: boolean, startTime?: number, duration?: number, overlap?: boolean, autoPlay?: boolean, asset?: number } }} [slots] -
+ * Same as {@link SoundComponent#slots}, also accepting the plain {@link SoundSlot} settings of each
+ * slot. The key of an entry names a slot that has no `name`.
+ * @ignore
  */
 
 const _properties = [
@@ -19,7 +34,8 @@ const _properties = [
 ];
 
 /**
- * Manages creation of {@link SoundComponent}s.
+ * Manages the {@link SoundComponent}s of an application. Reach it through `app.systems.sound`;
+ * components are created with {@link Entity#addComponent}, never by calling the system directly.
  *
  * @category Sound
  */
@@ -107,7 +123,9 @@ class SoundComponentSystem extends ComponentSystem {
                         volume: srcSlot.volume,
                         pitch: srcSlot.pitch,
                         loop: srcSlot.loop,
-                        duration: srcSlot.duration,
+                        // the duration the slot was given: its getter reports it clamped to
+                        // the loaded sound, which is 0 until the asset has loaded
+                        duration: srcSlot._duration,
                         startTime: srcSlot.startTime,
                         overlap: srcSlot.overlap,
                         autoPlay: srcSlot.autoPlay,
